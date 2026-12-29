@@ -1,0 +1,258 @@
+import { Expression, Variable, VariableDisplay, sin, cos } from './math'
+import { Rational } from './rational'
+
+/// A vector the maths keeps whole: a name and coordinates. Dot products of leaves are atoms of their own.
+export struct VecLeaf {
+    let id: Int
+    let latex: String
+    let text: String
+    let x: Expression
+    let y: Expression
+    let z: Expression
+    /// Known to have norm 1: its dot product with itself is the number 1.
+    let isUnit: Bool
+}
+
+/// coefficient * leaf: what a vector is made of.
+export struct VecPart {
+    let leaf: VecLeaf
+    let coefficient: Expression
+}
+
+/// A vector of three expressions. It also knows itself as a combination of leaf vectors with scalar coefficients,
+/// p = o + t d, and the dot product expands bilinearly into dot products of leaves: (o + t d) • n = (o•n) + t (d•n).
+/// Each of these (o•n) is one defined variable, written as such, so that the unknown t stays a plain variable and what is
+/// built on the vectors stays short. A vector built from coordinates is a leaf of its own; naming it (see named(_:))
+/// only changes how it is written.
+export struct Vec {
+    let x: Expression
+    let y: Expression
+    let z: Expression
+
+    /// The combination the coordinates are the sum of; nil for a vector made of coordinates, which is its own leaf.
+    var parts: VecPart[]? = null
+
+    static var leaves = Map<String, VecLeaf>()
+    static var dots = Map<String, Expression>()
+    static let mut leafCount = 0
+
+    /// The leaf with these coordinates (the same one every time); label is the name it is written with.
+    static leaf (_ x: Expression, _ y: Expression, _ z: Expression, label: String? = null, unit: Bool = false) -> VecLeaf {
+        let key = "${label ?? ''}|${unit}|${x.key}|${y.key}|${z.key}"
+
+        if let known = Vec.leaves.get(key) { return known }
+
+        Vec.leafCount += 1
+
+        let name = label ?? "v${Vec.leafCount}"
+        let latex = label == null ? "\\vec{v_{${Vec.leafCount}}}" : (name.length == 1 ? "\\vec{$name}" : "\\vec{\\mathrm{$name}}")
+        let made = VecLeaf(id: Vec.leafCount, latex: latex, text: name, x: x, y: y, z: z, isUnit: unit)
+
+        Vec.leaves.set(key, made)
+
+        return made
+    }
+
+    /// The dot product of two leaves: a number when it is one, else the defined variable standing for it.
+    static dot (_ a: VecLeaf, _ b: VecLeaf) -> Expression {
+        if a.id == b.id && a.isUnit { return Expression.constant(Rational(1)) }
+
+        let (first, second) = a.id <= b.id ? (a, b) : (b, a)
+        let key = "${first.id}|${second.id}"
+
+        if let known = Vec.dots.get(key) { return known }
+
+        let value = first.x * second.x + first.y * second.y + first.z * second.z
+        let isSquare = first.id == second.id
+        let latex = isSquare ? "{\\left\\|${first.latex}\\right\\|^{2}}" : "\\left(${first.latex} \\cdot ${second.latex}\\right)"
+        let text = isSquare ? "(${first.text}•${first.text})" : "(${first.text}•${second.text})"
+        let made = value.variables.length == 0 ? value : Variable.defining(value, display: VariableDisplay(latex: latex, text: text, normLatex: isSquare ? "\\left\\|${first.latex}\\right\\|" : null))
+
+        Vec.dots.set(key, made)
+
+        return made
+    }
+
+    isConstant: Bool { x.variables.length == 0 && y.variables.length == 0 && z.variables.length == 0 }
+
+    isZero: Bool { x.terms.length == 0 && y.terms.length == 0 && z.terms.length == 0 }
+
+    /// The leaves and coefficients this vector is made of.
+    combination: VecPart[] {
+        if let known = parts { return known }
+        if isZero { return [] }
+
+        return [VecPart(leaf: Vec.leaf(x, y, z), coefficient: 1)]
+    }
+
+    /// The vector of a combination: like leaves add their coefficients, the coordinates are the sum.
+    static combined (_ contributions: VecPart[]) -> Vec {
+        var index = Map<Int, Int>()
+        let mut merged: VecPart[] = []
+
+        for part in contributions {
+            if let i = index.get(part.leaf.id) {
+                merged[i] = VecPart(leaf: part.leaf, coefficient: merged[i].coefficient + part.coefficient)
+            } else {
+                index.set(part.leaf.id, merged.length)
+                merged.push(part)
+            }
+        }
+
+        // a coefficient that is a sum is named (see Expression.named): the products built on it do not multiply it out
+        let kept = merged.filter { part in part.coefficient.terms.length > 0 }.map { part in VecPart(leaf: part.leaf, coefficient: part.coefficient.terms.length > 1 ? part.coefficient.named : part.coefficient) }
+        let mut x = Expression.zero
+        let mut y = Expression.zero
+        let mut z = Expression.zero
+
+        for part in kept {
+            x = x + part.coefficient * part.leaf.x
+            y = y + part.coefficient * part.leaf.y
+            z = z + part.coefficient * part.leaf.z
+        }
+
+        return Vec(x: x, y: y, z: z, parts: kept)
+    }
+
+    /// The parts of this vector times a scalar.
+    scaledParts (_ factor: Expression) -> VecPart[] {
+        combination.map { part in VecPart(leaf: part.leaf, coefficient: factor * part.coefficient) }
+    }
+
+    /// Plain vectors of numbers compute on their coordinates; anything with a variable keeps its leaves.
+    operator + (lhs: Vec, rhs: Vec) -> Vec {
+        if lhs.isConstant && rhs.isConstant { return Vec(x: lhs.x + rhs.x, y: lhs.y + rhs.y, z: lhs.z + rhs.z) }
+
+        return Vec.combined(lhs.scaledParts(1) + rhs.scaledParts(1))
+    }
+
+    operator - (lhs: Vec, rhs: Vec) -> Vec {
+        if lhs.isConstant && rhs.isConstant { return Vec(x: lhs.x - rhs.x, y: lhs.y - rhs.y, z: lhs.z - rhs.z) }
+
+        return Vec.combined(lhs.scaledParts(1) + rhs.scaledParts(-1))
+    }
+
+    prefix operator - (expr: Vec) -> Vec {
+        if expr.isConstant { return Vec(x: -expr.x, y: -expr.y, z: -expr.z) }
+
+        return Vec.combined(expr.scaledParts(-1))
+    }
+
+    operator * (lhs: Expression, rhs: Vec) -> Vec {
+        if lhs.variables.length == 0 && rhs.isConstant { return Vec(x: lhs * rhs.x, y: lhs * rhs.y, z: lhs * rhs.z) }
+
+        return Vec.combined(rhs.scaledParts(lhs))
+    }
+
+    /// Bilinear: the dot products of the leaves, with the coefficients in front.
+    operator • (lhs: Vec, rhs: Vec) -> Expression {
+        if lhs.isConstant && rhs.isConstant { return lhs.x * rhs.x + lhs.y * rhs.y + lhs.z * rhs.z }
+
+        let mut total = Expression.zero
+
+        for a in lhs.combination {
+            for b in rhs.combination { total = total + a.coefficient * b.coefficient * Vec.dot(a.leaf, b.leaf) }
+        }
+
+        return total
+    }
+
+    squaredNorm: Expression { this • this }
+    norm: Expression { squaredNorm.named ** Rational(1, 2) }
+    normalized: Vec { squaredNorm.named ** Rational(-1, 2) * this }
+
+    /// The same vector with a name: it is written as \vec{name}, and its dot products with other leaves are named after it.
+    named (_ name: String) -> Vec {
+        Vec(x: x, y: y, z: z, parts: [VecPart(leaf: Vec.leaf(x, y, z, label: name, unit: Expression.hasUnitNorm([x, y, z])), coefficient: 1)])
+    }
+
+    /// Each coordinate named when it is composite (see Expression.named), as a leaf of its own; a unit vector (the squares
+    /// of its coordinates add up to 1 once written out) is a unit leaf, whose norm is the number 1.
+    atomized: Vec {
+        if isZero { return this }
+
+        let atoms = [x.named, y.named, z.named]
+        let leaf = Vec.leaf(atoms[0], atoms[1], atoms[2], unit: Expression.hasUnitNorm(atoms))
+
+        return Vec(x: atoms[0], y: atoms[1], z: atoms[2], parts: [VecPart(leaf: leaf, coefficient: 1)])
+    }
+
+    /// The same vector with f applied to the coordinates; a leaf whose coordinates change becomes another leaf.
+    mapped (_ f: (Expression) -> Expression) -> Vec {
+        guard let known = parts else { return Vec(x: f(x), y: f(y), z: f(z)) }
+
+        return Vec.combined(known.map { part in VecPart(leaf: Vec.mapped(part.leaf, f), coefficient: f(part.coefficient)) })
+    }
+
+    static mapped (_ leaf: VecLeaf, _ f: (Expression) -> Expression) -> VecLeaf {
+        let (mx, my, mz) = (f(leaf.x), f(leaf.y), f(leaf.z))
+
+        if mx.key == leaf.x.key && my.key == leaf.y.key && mz.key == leaf.z.key { return leaf }
+
+        return Vec.leaf(mx, my, mz, unit: leaf.isUnit)
+    }
+
+    /// Each coordinate with the variable replaced by a value, simplified (see Expression.evaluate(_:at:)).
+    evaluate (_ variable: Variable, at value: Expression) -> Vec {
+        mapped { e in e.evaluate(variable, at: value) }
+    }
+
+    /// Each coordinate with several variables replaced at once, by name (see Expression.evaluate(with:)).
+    evaluate (with values: Map<String, Expression>) -> Vec {
+        mapped { e in e.evaluate(with: values) }
+    }
+
+    /// v.evaluate(x: 1, y: t): each coordinate with the named variables replaced.
+    evaluate (**values: Expression) -> Vec { evaluate(with: values) }
+}
+extension Vec {
+    func rotated (pitch: Double = 0.0, yaw: Double = 0.0, roll: Double = 0.0) {
+        let pitchAxis = Vec(1, 0, 0) // Axe X (tangage / vertical)
+        let yawAxis   = Vec(0, 1, 0) // Axe Y (lacet / horizontal)
+        let rollAxis  = Vec(0, 0, 1) // Axe Z (roulis)
+
+        let qPitch = Quat.rotation(on: pitchAxis, with: pitch)
+        let qYaw   = Quat.rotation(on: yawAxis, with: yaw)
+        let qRoll  = Quat.rotation(on: rollAxis, with: roll)
+
+        // Combinaison des rotations : Roll appliqué en premier, puis Pitch, puis Yaw
+        let rotationTotale = qYaw * qPitch * qRoll
+
+        return rotationTotale.act(this)
+    }
+
+    func rotated (around axis: Vec, by angle: Double) {
+        let normalizedAxis = axis.normalized
+        let rotationQuaternion = Quat.rotation(on: normalizedAxis, with: angle)
+
+        return rotationQuaternion.act(this)
+    }
+
+    operator ^ (lhs: This, rhs: This) {
+        Vec(lhs.y * rhs.z - lhs.z * rhs.y, lhs.z * rhs.x - lhs.x * rhs.z, lhs.x * rhs.y - lhs.y * rhs.x)
+    }
+}
+
+export struct Quat: Printable {
+    let real: Expression
+    let imag: Vec
+
+    static rotation (on axis: Vec, with angle: Expression) -> Quat {
+        Quat(real: cos(angle / 2), imag: sin(angle / 2) * axis)
+    }
+
+    operator * (lhs: Quat, rhs: Quat) -> Quat {
+        Quat(
+            real: (lhs.real * rhs.real - (lhs.imag • rhs.imag)).named,
+            imag: (lhs.real * rhs.imag + rhs.real * lhs.imag + (lhs.imag ^ rhs.imag)).atomized
+        )
+    }
+
+    act (on vector: Vec) {
+        let t = (2 * (this.imag ^ vector)).atomized
+
+        return (vector + this.real * t + (this.imag ^ t)).atomized
+    }
+
+    description: String { "Quaternion(real: $real, imag: ${imag})" }
+}

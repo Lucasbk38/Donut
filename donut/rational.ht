@@ -1,0 +1,42 @@
+export struct Rational: Comparable, Printable {
+    let num: Int
+    let den: Int
+
+    init (_ num: Int, _ den: Int = 1) {
+        let divisor = gcd(num, den)
+        let sign = den < 0 ? -1 : 1
+
+        this.num = sign * (num / divisor)
+        this.den = sign * (den / divisor)
+    }
+
+    value: Double { Double(num) / Double(den) }
+
+    isInteger: Bool { den == 1 }
+
+    description: String { isInteger ? "$num" : "$num/$den" }
+
+    prefix operator - (r: Rational) -> Rational { Rational(-r.num, r.den) }
+
+    operator + (lhs: Rational, rhs: Rational) -> Rational { Rational(lhs.num * rhs.den + rhs.num * lhs.den, lhs.den * rhs.den) }
+    operator - (lhs: Rational, rhs: Rational) -> Rational { lhs + -rhs }
+    operator * (lhs: Rational, rhs: Rational) -> Rational { Rational(lhs.num * rhs.num, lhs.den * rhs.den) }
+    operator / (lhs: Rational, rhs: Rational) -> Rational { Rational(lhs.num * rhs.den, lhs.den * rhs.num) }
+
+    operator == (lhs: Rational, rhs: Rational) -> Bool { lhs.num == rhs.num && lhs.den == rhs.den }
+    operator < (lhs: Rational, rhs: Rational) -> Bool { lhs.num * rhs.den < rhs.num * lhs.den }
+}
+
+func gcd (_ a: Int, _ b: Int) -> Int {
+    let mut x = Math.abs(a)
+    let mut y = Math.abs(b)
+
+    while y != 0 {
+        let rest = x % y
+
+        x = y
+        y = rest
+    }
+
+    return x == 0 ? 1 : x
+}

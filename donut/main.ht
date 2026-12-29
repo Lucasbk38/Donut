@@ -1,0 +1,177 @@
+//
+//  main.ht
+//  Donut
+//
+//  Created by Lucas Bello-Kern on 10/29/26.
+//
+
+import { terminalSize, write, sleepSync } from 'heat/process'
+import { Expression, Variable, min } from './math'
+import { Vec, Quat } from './simd'
+import { Rational } from './rational'
+
+let (rows, cols) = terminalSize() ?? (50, 150)
+let size = Math.min(rows, cols)
+let maxAxis = Math.max(rows, cols)
+
+let mut m = (0..<rows).map { _ in (0..<cols).map { _ in 0.0 } }
+let chars = ' .:-=+*%#@'.split('')
+
+func draw () {
+    let mut frame = '\u{001B}[H'
+
+    for (l, y) in m.enumerated {
+        for e in l {
+            let mut nudged = e * 1.1
+
+                 if nudged > 1 { nudged = 1 }
+            else if nudged < 0 { nudged = 0 }
+
+            let i = Int(nudged * Double(chars.length - 1))
+
+            frame += chars[i]
+        }
+
+        if y < rows - 1 {
+            frame += '\n'
+        }
+    }
+
+    write(frame)
+}
+
+struct Ray {
+    let origin: Vec
+    let direction: Vec
+
+    func at (t: Expression) -> Vec {
+        origin + t * direction
+    }
+
+    func proj (to point: Vec) -> Vec {
+        let t = (direction • (point - origin)) / direction.squaredNorm
+        let proj = this.at(t: t)
+
+        return proj
+    }
+
+    func proj (to plane: Plane) -> Vec {
+        let t = -(plane.normal • origin) / (plane.normal • direction)
+        let proj = this.at(t: t)
+
+        return proj
+    }
+
+    func projWithT (to plane: Plane) {
+        let t = (plane.normal • (plane.center - origin)) / (plane.normal • direction)
+        let proj = this.at(t: t)
+
+        return (proj, t)
+    }
+
+    func intersects (with circle: Circle) {
+        let t = Variable.new('t')
+
+        let eq = (t * direction + origin - circle.center).squaredNorm - circle.radius**2
+
+        // a ray that misses the circle has no real root: no intersection, not a crash
+        guard let roots = try? eq.solve(t).array else { return [] }
+
+        return roots.map(this.at)
+    }
+}
+
+struct Circle {
+    let center: Vec
+    let radius: Double
+}
+
+struct Plane {
+    var center: Vec
+    var normal: Vec
+
+    func rotated (pitch: Double = 0.0, yaw: Double = 0.0, roll: Double = 0.0) -> Plane {
+        Plane(center: center, normal: normal.rotated(pitch: pitch, yaw: yaw, roll: roll))
+    }
+}
+
+protocol Renderable {
+    func getContact (from ray: Ray) -> Vec
+}
+
+struct Donut: Renderable {
+    var plane: Plane
+    var innerRadius: Double
+    var outerRadius: Double
+
+    func getContact (from ray: Ray) {
+        let T = Variable.new('t')
+        let p = ray.origin + T * ray.direction
+
+        let z = p • plane.normal
+        let planeProjection = (p - z * plane.normal)
+        let eq = (planeProjection.squaredNorm + outerRadius**2 + z**2 - innerRadius**2)**2 - 4*outerRadius**2 * planeProjection.squaredNorm
+        let t = min((try! eq.solve(T)).array)
+        let outerCirclePoint = p.evaluate(T, t)
+
+        let innerCirclePoint = plane.center + outerRadius * planeProjection.evaluate(T, at: t).normalized
+
+        return (outerCirclePoint - innerCirclePoint).normalized
+    }
+}
+
+let light = Vec(0, 0, 1).normalized.named('L')
+let alpha = 1.0/60.0
+let mut t = 0.0
+
+// The pixel (x, y) as screen coordinates u, v (centred, and y doubled since a character is twice as high as wide):
+// the formulas do not depend on the terminal's size, and the loop below computes u, v for each pixel.
+let U = Variable('u')
+let V = Variable('v')
+
+func screen (x: Int, y: Int) -> (Double, Double) {
+    ((Double(x) - Double(cols)/2) / Double(size), (Double(y) - Double(rows)/2) / Double(size) * 2)
+}
+
+let ray = Ray(
+    origin: Vec(U, V, -10),
+    direction: Vec(0, 0, 1)
+)
+
+// The plane's normal as variables too: the symbolic work (contact, normal, shading) runs once, then each frame only
+// feeds the current normal into the compiled shading, plain Double arithmetic per pixel.
+let T = Variable('t')
+let donut = Donut(
+    plane: Plane(
+        center: Vec(0, 0, 0),
+        normal: (Quat.rotation(on: Vec(1, 0, 0), with: T*2) * Quat.rotation(on: Vec(1, 1, 0).normalized, with: T * 5.0)).act(on: Vec(0, 0, 1))
+        // normal: Vec(0, 0, 1)
+    ),
+    innerRadius: 0.4,
+    outerRadius: 0.6
+)
+let normal = donut.getContact(from: ray)
+let expr = ((light • normal) * (normal • ray.direction))
+// One definition per line, each computed from u, v, t and the lines above it; the last one is the brightness I.
+let lines = expr.namedLatexLines
+let mut shown: String[] = []
+for (line, i) in lines.enumerated { shown.push(i == lines.length - 1 ? "I = ${line}" : line) }
+let pixel = "u = \\frac{x - c/2}{s},\\; v = \\frac{2 (y - r/2)}{s} \\quad \\text{(pixel x, y; r rows, c columns, } s = \\min(r, c)\\text{)}"
+print("LATEX: \\begin{gathered}${pixel} \\\\ ${shown.joined(' \\\\ ')}\\end{gathered}")
+let shade = try! expr.compiled(for: [U, V, T])
+
+while true {
+    for y in 0..<rows {
+        for x in 0..<cols {
+            let (u, v) = screen(x: x, y: y)
+            let value = shade([u, v, t])
+
+            // NaN on the ray through the donut's centre, where the normal divides by 0
+            m[y][x] = value == value ? value : 0
+        }
+    }
+
+    draw()
+    sleepSync(seconds: alpha)
+    t += alpha
+}

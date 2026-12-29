@@ -1,0 +1,7 @@
+.heat-cache/
+generated/
+node_modules/
+dist/
+.vscode/
+.DS_Store
+*.log

@@ -1,0 +1,2395 @@
+import { Rational } from './rational'
+
+/// A place a value is computed into once: copies of a struct share it.
+func emptyCache <T> () -> &T? {
+    var value: T? = null
+
+    return &value
+}
+
+protocol Latex {
+    var latex: String
+}
+
+enum Base <E> {
+    case variable (name: String)
+    case compound (expression: E)
+    case maximum (operands: E[])
+    case call (name: String, argument: E)
+}
+
+struct Factor <E> {
+    let base: Base<E>
+    let exponent: Rational
+
+    // key and sortKey, computed once: they are read at every merge and sort, and the factor never changes
+    var cachedKey: &String? = emptyCache()
+    var cachedSortKey: &String? = emptyCache()
+}
+
+extension Factor <E> where E == Expression {
+    /// Two factors with the same key have the same base and merge.
+    key: String {
+        if let known = cachedKey.value { return known }
+
+        let made = baseKey
+        cachedKey.value = made
+
+        return made
+    }
+
+    baseKey: String {
+        switch base {
+            case .variable(let name) { return name }
+            case .compound(let expression) { return "(${expression.key})" }
+            case .maximum(let operands) { return "max(${operands.map { operand in operand.key }.joined(';')})" }
+            case .call(let functionName, let argument) { return "$functionName(${argument.key})" }
+        }
+    }
+
+    /// Variables come before compound bases, then by name.
+    sortKey: String {
+        if let known = cachedSortKey.value { return known }
+
+        let made = baseSortKey
+        cachedSortKey.value = made
+
+        return made
+    }
+
+    baseSortKey: String {
+        switch base {
+            case .variable(let name) { return "0$name" }
+            case .compound(let expression) { return "1($expression.description)" }
+            case .maximum(_) { return "2$description" }
+            case .call(_, _) { return "2$description" }
+        }
+    }
+
+    /// A single-letter variable to a positive integer power, which can be written without a separator: xy^2.
+    isCompact: Bool {
+        switch base {
+            case .variable(let name) { return name.length == 1 && exponent.isInteger && exponent.num > 0 }
+            case .compound(_) { return false }
+            case .maximum(_) { return false }
+            case .call(_, _) { return false }
+        }
+    }
+
+    /// A compound base that simplifies away: one raised to a positive integer expands, a one-term one raised to any integer
+    /// distributes, and a number to a fractional power that is not in its folded form (see Expression.constantPower):
+    /// c^(k/n) with k != 1 for c > 0, an exponent outside (0, 1) for c < 0.
+    isReducible: Bool {
+        switch base {
+            case .variable(_) { return false }
+            case .maximum(_) { return false }
+            case .call(_, _) { return false }
+            case .compound(let expression) {
+                // 0 to a negative power is a division by zero: constantPower gives this same factor back, so expanding it never ends
+                if expression.terms.length == 0 { return exponent.num > 0 }
+
+                if exponent.isInteger { return exponent.num > 0 || expression.terms.length <= 1 }
+
+                guard let value = expression.rationalValue else { return false }
+
+                if value > Rational(0) { return exponent.num != 1 || !Expression.isFoldedRoot(value, exponent.den) }
+
+                return exponent < Rational(0) || exponent > Rational(1) || exponent.hasOddDenominator
+            }
+        }
+    }
+
+    /// The factor with the variable replaced by an expression, simplified (see Expression.substituting(_:_:)).
+    substituting (_ name: String, _ value: Expression) -> Expression {
+        switch base {
+            case .variable(let variable) {
+                if variable == name { return value.power(exponent) }
+
+                // a defined variable whose value uses the variable stands for the substituted value
+                if let definition = Variable.definitions.get(variable), definition.variables.contains(name) {
+                    return Variable.defining(definition.substituting(name, value)).power(exponent)
+                }
+
+                return expanded
+            }
+            case .compound(let expression) { return expression.substituting(name, value).power(exponent) }
+            case .maximum(let operands) { return Expression.maximum(of: operands.map { operand in operand.substituting(name, value) }).power(exponent) }
+            case .call(let functionName, let argument) { return Expression.applying(functionName, to: argument.substituting(name, value)).power(exponent) }
+        }
+    }
+
+    /// What the square of this base is rewritten to, when a rule applies: cos(a)^2 = 1 - sin(a)^2.
+    squareRule: Expression? {
+        switch base {
+            case .variable(_) { return null }
+            case .compound(_) { return null }
+            case .maximum(_) { return null }
+            case .call(let functionName, let argument) {
+                if functionName != 'cos' { return null }
+
+                return Expression.constant(Rational(1)) - Expression.applying('sin', to: argument).power(Rational(2))
+            }
+        }
+    }
+
+    /// A variable, or a base with a variable inside: what a number or a constant root is not.
+    dependsOnVariables: Bool {
+        switch base {
+            case .variable(_) { return true }
+            case .compound(let expression) { return expression.variables.length > 0 }
+            case .maximum(_) { return true }
+            case .call(_, let argument) { return argument.variables.length > 0 }
+        }
+    }
+
+    /// The factor with the defined variables whose value uses the variable written out (see Expression.inlining(_:)).
+    inlining (_ name: String, _ done: &Map<String, Expression>) -> Expression {
+        switch base {
+            case .variable(let variable) {
+                guard let definition = Variable.definitions.get(variable), definition.variables.contains(name) else { return expanded }
+
+                if let known = done.get(variable) { return known.power(exponent) }
+
+                let written = definition.inlining(name, &done)
+                done.set(variable, written)
+
+                return written.power(exponent)
+            }
+            case .compound(let expression) { return expression.inlining(name, &done).power(exponent) }
+            case .maximum(let operands) { return Expression.maximum(of: operands.map { operand in operand.inlining(name, &done) }).power(exponent) }
+            case .call(let functionName, let argument) { return Expression.applying(functionName, to: argument.inlining(name, &done)).power(exponent) }
+        }
+    }
+
+    /// The factor as an expression in canonical form.
+    expanded: Expression {
+        switch base {
+            case .variable(let name) { return Expression.variable(name).power(exponent) }
+            case .compound(let expression) { return expression.power(exponent) }
+            case .maximum(let operands) { return Expression.maximum(of: operands).power(exponent) }
+            case .call(let functionName, let argument) { return Expression.applying(functionName, to: argument).power(exponent) }
+        }
+    }
+
+    description: String {
+        let exponentText = exponent.isInteger ? "$exponent" : "($exponent)"
+
+        switch base {
+            case .variable(let name) { return exponent == Rational(1) ? displayName(name) : "${displayName(name)}^$exponentText" }
+            case .compound(let expression) {
+                let baseText = expression.isNatural ? expression.description : "($expression.description)"
+
+                return "$baseText^$exponentText"
+            }
+            case .maximum(let operands) {
+                let call = "max(${operands.map { operand in operand.description }.joined(', ')})"
+
+                return exponent == Rational(1) ? call : "$call^$exponentText"
+            }
+            case .call(let functionName, let argument) {
+                let call = "$functionName(${argument.description})"
+
+                return exponent == Rational(1) ? call : "$call^$exponentText"
+            }
+        }
+    }
+
+    /// The factor in LaTeX without its exponent's sign (Term.latex puts negative powers under the fraction bar):
+    /// x^{2}, \sqrt{x}, \sqrt[3]{a b}^{2}, \left(a + b\right)^{3}.
+    latex: String {
+        let power = exponent.magnitude
+        if power == Rational(1) { return latexBase(wrapped: false) }
+        if let norm = normLatex {
+            let doubled = power * Rational(2)
+            if doubled == Rational(1) { return norm }
+            if doubled.isInteger { return "${norm}^{${doubled}}" }
+        }
+        if power.isInteger { return "${latexBase(wrapped: true)}^{${power}}" }
+
+        let index = power.den == 2 ? '' : "[${power.den}]"
+        let root = "\\sqrt${index}{${latexBase(wrapped: false)}}"
+
+        return power.num == 1 ? root : "${root}^{${power.num}}"
+    }
+
+    /// For a squared norm shown by its name, the norm alone (see VariableDisplay.normLatex).
+    normLatex: String? {
+        switch base {
+            case .variable(let name) {
+                guard Variable.latexKeepsNames || Variable.definitions.get(name) == null else { return null }
+                guard Variable.latexNumbers.get(name) == null else { return null }
+                guard let display = Variable.displays.get(name) else { return null }
+
+                return display.normLatex
+            }
+            case .compound(_) { return null }
+            case .maximum(_) { return null }
+            case .call(_, _) { return null }
+        }
+    }
+
+    /// The base in LaTeX, in parentheses when a power applies to a sum.
+    latexBase (wrapped: Bool) -> String {
+        switch base {
+            case .variable(let name) {
+                guard !Variable.latexKeepsNames, let definition = Variable.definitions.get(name) else { return latexName(name) }
+
+                return Variable.unwrappedLatex(name, definition, wrapped: wrapped)
+            }
+            case .compound(let expression) {
+                return wrapped && !expression.isNatural ? "\\left(${expression.latex}\\right)" : expression.latex
+            }
+            case .maximum(let operands) { return "\\max\\left(${operands.map { operand in operand.latex }.joined(', ')}\\right)" }
+            case .call(let functionName, let argument) { return "\\${functionName}\\left(${argument.latex}\\right)" }
+        }
+    }
+
+    /// A variable to an integer power (not a root), which Expression.latexParts keeps in the polynomial part.
+    isVariable: Bool {
+        switch base {
+            case .variable(_) { return exponent.isInteger }
+            case .compound(_) { return false }
+            case .maximum(_) { return false }
+            case .call(_, _) { return false }
+        }
+    }
+
+    /// The factor with the compound bases equal to key, at any depth, written as the variable name.
+    naming (_ key: String, _ name: String) -> Factor<Expression> {
+        switch base {
+            case .variable(_) { return this }
+            case .compound(let expression) {
+                if expression.key == key { return Factor(base: Base.variable(name: name), exponent: exponent) }
+
+                return Factor(base: Base.compound(expression: expression.naming(key, name)), exponent: exponent)
+            }
+            case .maximum(let operands) {
+                return Factor(base: Base.maximum(operands: operands.map { operand in operand.naming(key, name) }), exponent: exponent)
+            }
+            case .call(let functionName, let argument) {
+                return Factor(base: Base.call(name: functionName, argument: argument.naming(key, name)), exponent: exponent)
+            }
+        }
+    }
+
+    /// The largest exponent two compound real roots have in common (same denominator and sign), nil when they do not pair.
+    sharedRoot (with other: Factor<Expression>) -> Rational? {
+        guard isRoot && other.isRoot && exponent.den == other.exponent.den else { return null }
+        guard (exponent.num > 0) == (other.exponent.num > 0) else { return null }
+
+        return exponent.num > 0 ? Rational(Math.min(exponent.num, other.exponent.num), exponent.den) : Rational(Math.max(exponent.num, other.exponent.num), exponent.den)
+    }
+
+    /// A compound base under a fractional power that is real whatever the variables are: an odd denominator,
+    /// or an even one on a positive number (sqrt(2)); a sum under a square root may be negative.
+    isRoot: Bool {
+        switch base {
+            case .variable(_) { return false }
+            case .compound(let expression) {
+                if exponent.isInteger { return false }
+                if exponent.hasOddDenominator { return true }
+                guard let value = expression.rationalValue else { return false }
+
+                return value > Rational(0)
+            }
+            case .maximum(_) { return false }
+            case .call(_, _) { return false }
+        }
+    }
+
+    /// Provably >= 0 for every value of the variables: an even power or a real even root, a positive variable
+    /// (Variable('a', positive: true)), a base that is a sum of such terms, a max with one such operand.
+    isNonNegative: Bool {
+        if exponent.num % 2 == 0 || !exponent.hasOddDenominator { return true }
+
+        switch base {
+            case .variable(let name) { return Variable.positiveNames.has(name) || (Variable.definitions.get(name)?.isNonNegative ?? false) }
+            case .compound(let expression) { return expression.isNonNegative }
+            case .maximum(let operands) { return !operands.every { operand in !operand.isNonNegative } }
+            case .call(_, _) { return false }
+        }
+    }
+
+    /// The product of two compound bases, nil when it is too big to be worth trying (bounds the rewriting).
+    baseProduct (with other: Factor<Expression>) -> Expression? {
+        switch base {
+            case .variable(_) { return null }
+            case .compound(let a) {
+                switch other.base {
+                    case .variable(_) { return null }
+                    case .compound(let b) { return a.terms.length * b.terms.length <= maxRootProduct ? a * b : null }
+                    case .maximum(_) { return null }
+                    case .call(_, _) { return null }
+                }
+            }
+            case .maximum(_) { return null }
+            case .call(_, _) { return null }
+        }
+    }
+
+    /// The order inside a term: variables by name, then compound bases: a x^2, not x^2 a.
+    isBefore (_ other: Factor<Expression>) -> Bool { sortKey < other.sortKey }
+
+    /// The order between terms: larger exponents first, then by name, so that b^2 comes before ac.
+    outranks (_ other: Factor<Expression>) -> Bool {
+        if exponent != other.exponent { return exponent > other.exponent }
+
+        return sortKey < other.sortKey
+    }
+}
+
+/// The most terms (product of the two term counts) tried when looking for two roots to merge.
+let maxRootProduct = 64
+
+extension Rational {
+    /// An odd denominator makes the power a real root of any sign: (-8)^(1/3) = -2.
+    hasOddDenominator: Bool { den % 2 == 1 }
+
+    magnitude: Rational { num < 0 ? -this : this }
+
+    /// The largest integer not above this number.
+    floor: Int { num % den < 0 ? num / den - 1 : num / den }
+
+    /// This number to an integer power, exactly.
+    power (_ n: Int) -> Rational {
+        if n < 0 { return Rational(1) / power(-n) }
+
+        let mut result = Rational(1)
+
+        for _ in 0..<n { result = result * this }
+
+        return result
+    }
+
+    /// A decimal literal as the exact fraction it was written as: 2.5 is 5/2, 0.1 is 1/10. At most 15 decimals.
+    static exact (_ value: Double) -> Rational {
+        let mut scale = 1.0
+
+        for _ in 0..<15 {
+            if Double(Math.round(value * scale)) / scale == value { break }
+
+            scale *= 10
+        }
+
+        return Rational(Math.round(value * scale), Int(scale))
+    }
+}
+
+/// The real power of a number, for numeric evaluation: a negative base with an odd denominator keeps the sign of its
+/// numerator, (-8)^(2/3) = 4. A negative base with an even denominator is not real (NaN).
+func realPower (_ base: Double, _ exponent: Rational) -> Double {
+    if base >= 0 || exponent.isInteger || !exponent.hasOddDenominator { return Math.pow(base, exponent.value) }
+
+    let sign = Math.abs(exponent.num) % 2 == 1 ? -1.0 : 1.0
+
+    return sign * Math.pow(-base, exponent.value)
+}
+
+func integerGcd (_ a: Int, _ b: Int) -> Int {
+    let mut x = Math.abs(a)
+    let mut y = Math.abs(b)
+
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+
+    return x
+}
+
+/// max(a, b) of two expressions, simplified (see Expression.maximum(of:)).
+export func max (_ a: Expression, _ b: Expression) -> Expression { Expression.maximum(of: [a, b]).named }
+
+/// The largest of several expressions: max(roots).
+export func max (_ values: Expression[]) -> Expression { Expression.maximum(of: values).named }
+
+/// min(a, b) of two expressions, simplified as -max(-a, -b) (see Expression.maximum(of:)).
+export func min (_ a: Expression, _ b: Expression) -> Expression { min([a, b]) }
+
+/// The smallest of several expressions: -max of their opposites.
+export func min (_ values: Expression[]) -> Expression { -Expression.maximum(of: values.map { value in -value }).named }
+
+/// sin(x) of an expression, simplified (see Expression.applying(_:to:)).
+export func sin (_ x: Expression) -> Expression { Expression.applying('sin', to: x) }
+
+/// cos(x) of an expression, simplified (see Expression.applying(_:to:)).
+export func cos (_ x: Expression) -> Expression { Expression.applying('cos', to: x) }
+
+/// arccos(x) of an expression (NaN outside -1...1: not a real angle), see Expression.applying(_:to:).
+export func acos (_ x: Expression) -> Expression { Expression.applying('arccos', to: x) }
+
+/// The numeric function behind a Base.call name.
+func numericFunction (_ name: String) throws -> (Double) -> Double {
+    if name == 'sin' { return { x in Math.sin(x) } }
+    if name == 'cos' { return { x in Math.cos(x) } }
+    if name == 'arccos' { return { x in Math.acos(x) } }
+
+    throw Error("Unknown function $name")
+}
+
+/// The largest divisor tried when pulling perfect powers out of an integer.
+let maxTrialDivisor = 10000
+
+/// The most variables whose changes a compiled expression tracks (see Expression.compiled); the others count as always changed.
+let maxCachedInputs = 8
+
+/// n = root^index * rest.
+struct IntegerRoot {
+    let root: Int
+    let rest: Int
+}
+
+func integerPower (_ base: Int, _ exponent: Int) -> Int {
+    let mut result = 1
+
+    for _ in 0..<exponent { result *= base }
+
+    return result
+}
+
+/// Pulls the perfect powers of the given index out of n by trial division: 808 = 2^2 * 202 for index 2.
+/// What is left may still hold a perfect power of a prime above maxTrialDivisor, unless it is one itself.
+func extractRoot (_ n: Int, _ index: Int) -> IntegerRoot {
+    let mut rest = n
+    let mut root = 1
+    let mut divisor = 2
+
+    while divisor <= maxTrialDivisor && integerPower(divisor, index) <= rest {
+        let mut count = 0
+
+        while rest % divisor == 0 {
+            rest = rest / divisor
+            count += 1
+        }
+
+        root *= integerPower(divisor, count / index)
+        rest *= integerPower(divisor, count % index)
+        divisor += 1
+    }
+
+    let whole = Math.round(Math.pow(Double(rest), 1.0 / Double(index)))
+
+    if whole > 1 && integerPower(whole, index) == rest { return IntegerRoot(root: root * whole, rest: 1) }
+
+    return IntegerRoot(root: root, rest: rest)
+}
+
+/// coefficient * factors; the factors have distinct bases and non-zero exponents and are sorted.
+struct Term {
+    let coefficient: Rational
+    let factors: Factor<Expression>[]
+
+    // signature, computed once (see Factor.cachedKey)
+    var cachedSignature: &String? = emptyCache()
+
+    /// The factors other than plain variables, which Expression.latexParts gathers terms by.
+    radicalSignature: String { factors.filter { factor in !factor.isVariable }.map { factor in "${factor.key}^${factor.exponent}" }.joined(',') }
+
+    /// The term with the compound bases equal to key written as the variable name (see Expression.namedLatex).
+    naming (_ key: String, _ name: String) -> Term {
+        Term(coefficient: coefficient, factors: factors.map { factor in factor.naming(key, name) })
+    }
+
+    /// The sum of the exponents, used to order terms: the highest degree comes first.
+    totalDegree: Double { factors.reduce(0.0) { total, factor in total + factor.exponent.value } }
+
+    /// Identifies the factors, not the coefficient: terms with the same signature are like terms.
+    signature: String {
+        if let known = cachedSignature.value { return known }
+
+        let made = factors.map { factor in "${factor.key}^${factor.exponent}" }.joined(',')
+        cachedSignature.value = made
+
+        return made
+    }
+
+    /// Higher degree first, then factor by factor (see Factor.outranks).
+    isBefore (_ other: Term) -> Bool {
+        if totalDegree != other.totalDegree { return totalDegree > other.totalDegree }
+
+        let shared = Math.min(factors.length, other.factors.length)
+
+        for i in 0..<shared {
+            if factors[i].key != other.factors[i].key || factors[i].exponent != other.factors[i].exponent {
+                return factors[i].outranks(other.factors[i])
+            }
+        }
+
+        return false
+    }
+
+    /// The term in LaTeX without its sign; the coefficient's denominator and negative powers go under a fraction bar.
+    latex: String {
+        let magnitude = coefficient.magnitude
+        let upper = factors.filter { factor in factor.exponent > Rational(0) }.map { factor in factor.latex }
+        let lower = factors.filter { factor in factor.exponent < Rational(0) }.map { factor in factor.latex }
+        let top = magnitude.num == 1 && upper.length > 0 ? upper : ["${magnitude.num}"] + upper
+        let bottom = magnitude.den == 1 ? lower : ["${magnitude.den}"] + lower
+
+        return bottom.length == 0 ? top.joined(' ') : "\\frac{${top.joined(' ')}}{${bottom.joined(' ')}}"
+    }
+
+    /// The term as text without its sign: 'x^2', '4ac', '2 * rate * time'.
+    text (magnitude: Rational) -> String {
+        if factors.length == 0 { return "$magnitude" }
+
+        let compact = factors.filter { factor in !factor.isCompact }.length == 0
+        let parts = factors.map { factor in factor.description }
+        let isOne = magnitude == Rational(1)
+
+        if compact {
+            // a fraction is spaced from its variables: 4/27 p^3, but 4ac
+            let separator = magnitude.isInteger ? '' : ' '
+
+            return (isOne ? '' : "$magnitude$separator") + parts.joined('')
+        }
+
+        return (isOne ? parts : ["$magnitude"] + parts).joined(' * ')
+    }
+
+    /// The exponent of the variable in this term, 0 when it is absent; nil when it does not appear as a plain power
+    /// (inside a compound base, or to a negative or fractional exponent) and so has no degree.
+    degree (in name: String) -> Int? {
+        let mut power = 0
+
+        for factor in factors {
+            switch factor.base {
+                case .variable(let variable) {
+                    if variable == name {
+                        guard factor.exponent.isInteger && factor.exponent.num > 0 else { return null }
+                        power = factor.exponent.num
+                    }
+
+                    if let definition = Variable.definitions.get(variable), definition.variables.contains(name) { return null }
+                }
+                case .compound(let expression) {
+                    if expression.variables.contains(name) { return null }
+                }
+                case .maximum(let operands) {
+                    for operand in operands { if operand.variables.contains(name) { return null } }
+                }
+                case .call(_, let argument) {
+                    if argument.variables.contains(name) { return null }
+                }
+            }
+        }
+
+        return power
+    }
+
+    /// The term with the variable's factor removed when the variable has exactly this power, nil for any other term.
+    dividing (_ name: String, power: Int) -> Term? {
+        let own = factors.filter { factor in factor.key == name }
+        let others = factors.filter { factor in factor.key != name }
+        let exponent = own.length == 0 ? Rational(0) : own[0].exponent
+
+        return exponent == Rational(power) ? Term(coefficient: coefficient, factors: others) : null
+    }
+
+    /// The term with the variable replaced by an expression, simplified.
+    substituting (_ name: String, _ value: Expression) -> Expression {
+        factors.reduce(Expression.constant(coefficient)) { total, factor in total * factor.substituting(name, value) }
+    }
+
+    /// The term with the defined variables that use the variable written out (see Expression.inlining(_:)).
+    inlining (_ name: String, _ done: &Map<String, Expression>) -> Expression {
+        factors.reduce(Expression.constant(coefficient)) { total, factor in total * factor.inlining(name, &done) }
+    }
+
+    numericValue (with values: Map<String, Double>) throws -> Double {
+        let mut product = coefficient.value
+
+        for factor in factors {
+            let base = try baseValue(of: factor, with: values)
+
+            product *= realPower(base, factor.exponent)
+        }
+
+        return product
+    }
+
+    baseValue (of factor: Factor<Expression>, with values: Map<String, Double>) throws -> Double {
+        switch factor.base {
+            case .variable(let name) {
+                if let definition = Variable.definitions.get(name), !values.has(name) { return try definition.numericValue(with: values) }
+
+                guard let value = values.get(name) else { throw Error("No value for variable $name") }
+
+                return value
+            }
+            case .compound(let expression) { return try expression.numericValue(with: values) }
+            case .maximum(let operands) {
+                let mut largest = try operands[0].numericValue(with: values)
+
+                // a complex root evaluates to NaN: max skips it, so that min(roots) is the smallest real root
+                for operand in operands {
+                    let value = try operand.numericValue(with: values)
+
+                    if value > largest || largest != largest { largest = value }
+                }
+
+                return largest
+            }
+            case .call(let functionName, let argument) {
+                let apply = try numericFunction(functionName)
+
+                return apply(try argument.numericValue(with: values))
+            }
+        }
+    }
+}
+
+/// A symbolic expression: a sum of terms, each a number times a product of powers.
+/// Numbers mix with expressions on either side (3 * x, x - 67); x ** 2, x ** Rational(1, 2) and x ** -1 raise to a power.
+export struct Expression: Printable, Latex {
+    let terms: Term[]
+
+    // key, description and variables, computed once (see Factor.cachedKey)
+    var cachedKey: &String? = emptyCache()
+    var cachedDescription: &String? = emptyCache()
+    var cachedVariables: &String[]? = emptyCache()
+
+    static let zero = Expression(terms: [])
+
+    static constant (_ value: Rational) -> Expression {
+        value == Rational(0) ? Expression.zero : Expression(terms: [Term(coefficient: value, factors: [])])
+    }
+
+    /// A decimal number as the exact fraction it was written as (see Rational.exact).
+    static constant (_ value: Double) -> Expression { Expression.constant(Rational.exact(value)) }
+
+    static variable (_ name: String) -> Expression {
+        Expression(terms: [Term(coefficient: Rational(1), factors: [Factor(base: Base.variable(name: name), exponent: Rational(1))])])
+    }
+
+    /// The exact value of an expression that is a plain number, 0 included.
+    rationalValue: Rational? {
+        if terms.length == 0 { return Rational(0) }
+
+        return terms.length == 1 && terms[0].factors.length == 0 ? terms[0].coefficient : null
+    }
+
+    /// A positive whole number, which prints without parentheses under a power: 202^(1/2).
+    isNatural: Bool {
+        guard let value = rationalValue else { return false }
+
+        return value.isInteger && value > Rational(0)
+    }
+
+    /// The value, as a Double, of an expression with no variable in it, roots included: 2 * 202^(1/2) is 28.42...
+    constantValue: Double? {
+        if let value = rationalValue { return value.value }
+
+        guard variables.length == 0 else { return null }
+
+        return try? numericValue(with: Map<String, Double>())
+    }
+
+    /// The name when this expression is exactly one variable.
+    variableName: String? {
+        guard terms.length == 1 && terms[0].coefficient == Rational(1) && terms[0].factors.length == 1 else { return null }
+
+        let factor = terms[0].factors[0]
+
+        guard factor.exponent == Rational(1) else { return null }
+
+        switch factor.base {
+            case .variable(let name) { return name }
+            case .compound(_) { return null }
+            case .maximum(_) { return null }
+            case .call(_, _) { return null }
+        }
+    }
+
+    /// The names of all the variables, inside compound bases too, sorted.
+    variables: String[] {
+        if let known = cachedVariables.value { return known }
+
+        let made = variableNames
+        cachedVariables.value = made
+
+        return made
+    }
+
+    variableNames: String[] {
+        var names = Set<String>()
+
+        for term in terms {
+            for factor in term.factors {
+                switch factor.base {
+                    case .variable(let name) {
+                        // a defined variable depends on what its value depends on
+                        if let definition = Variable.definitions.get(name) { for inner in definition.variables { names.add(inner) } } else { names.add(name) }
+                    }
+                    case .compound(let expression) { for name in expression.variables { names.add(name) } }
+                    case .maximum(let operands) { for operand in operands { for name in operand.variables { names.add(name) } } }
+                    case .call(_, let argument) { for name in argument.variables { names.add(name) } }
+                }
+            }
+        }
+
+        return names.toArray.sorted()
+    }
+
+    /// The variables this expression depends on, inside compound bases and max too, sorted by name:
+    /// (x + 2y)^(1/2) - 3 depends on [x, y], a number on none.
+    dependencies () -> Variable[] { variables.map { name in Variable(name, fresh: true) } }
+
+    description: String {
+        if let known = cachedDescription.value { return known }
+
+        let made = text
+        cachedDescription.value = made
+
+        return made
+    }
+
+    /// The expression as text, written out (description caches it).
+    text: String {
+        if terms.length == 0 { return '0' }
+
+        let mut text = ''
+
+        for term in terms {
+            let body = term.text(magnitude: term.coefficient.magnitude)
+            let sign = term.coefficient < Rational(0) ? '-' : '+'
+
+            text += text == '' ? (sign == '-' ? '-' : '') + body : " $sign $body"
+        }
+
+        return text
+    }
+
+    /// The expression in LaTeX; a monomial common to all the terms comes out of the sum when that is shorter:
+    /// 2 a x + 4 a y is 2 a (x + 2 y).
+    latex: String { Expression.factoredLatex(this) }
+
+    /// This expression in LaTeX with a monomial common to all the terms taken out when that is shorter.
+    static factoredLatex (_ expression: Expression) -> String {
+        if expression.terms.length < 2 { return expression.plainLatex }
+
+        guard let monomial = expression.commonMonomial else { return expression.plainLatex }
+
+        let scale = Expression(terms: [monomial])
+        let inverse = monomial.factors.map { factor in Factor(base: factor.base, exponent: Rational(0) - factor.exponent) }
+        let rest = Expression.sum(of: expression.terms.map { term in Term(coefficient: term.coefficient / monomial.coefficient, factors: Expression.merge(term.factors + inverse)) })
+        let factored = "${scale.plainLatex} \\left(${rest.latex}\\right)"
+        let plain = expression.plainLatex
+
+        return factored.length < plain.length ? factored : plain
+    }
+
+    /// The terms one after the other, nothing taken out.
+    plainLatex: String {
+        if terms.length == 0 { return '0' }
+
+        let mut text = ''
+
+        for part in latexParts {
+            let sign = part.startsWith('-') ? '-' : '+'
+            let body = part.dropFirst()
+
+            text += text == '' ? (sign == '-' ? '-' : '') + body : " $sign $body"
+        }
+
+        return text
+    }
+
+    /// The terms in LaTeX, each with its sign first. Terms with the same roots and maxima are written as one fraction
+    /// over a common denominator: 2q/(a sqrt(D)) - bp/(a^2 sqrt(D)) is (2aq - bp)/(a^2 sqrt(D)).
+    latexParts: String[] {
+        var groups = Map<String, Term[]>()
+        let mut order: String[] = []
+
+        for term in terms {
+            let key = term.radicalSignature
+
+            if let known = groups.get(key) {
+                groups.set(key, known + [term])
+            } else {
+                groups.set(key, [term])
+                order = order + [key]
+            }
+        }
+
+        return order.flatMap { key in Expression.groupLatex(groups.get(key)!) }
+    }
+
+    /// One group of latexParts: a single fraction when that gathers something, else the terms one by one.
+    static groupLatex (_ members: Term[]) -> String[] {
+        let radicals = members[0].factors.filter { factor in !factor.isVariable }
+        let plain = Expression(terms: members.map { term in Term(coefficient: term.coefficient, factors: term.factors.filter { factor in factor.isVariable }) })
+        let denominator = plain.denominatorMonomial
+        let gathers = radicals.length > 0 || denominator.factors.length > 0
+
+        if members.length == 1 || !gathers {
+            return members.map { term in (term.coefficient < Rational(0) ? '-' : '+') + term.latex }
+        }
+
+        let numerator = Expression.sum(of: plain.terms.map { term in Term(coefficient: term.coefficient * denominator.coefficient, factors: Expression.merge(term.factors + denominator.factors)) })
+        let negative = numerator.terms[0].coefficient < Rational(0)
+        let top = negative ? -numerator : numerator
+        let upper = radicals.filter { factor in factor.exponent > Rational(0) }.map { factor in factor.latex }
+        let lower = radicals.filter { factor in factor.exponent < Rational(0) }.map { factor in factor.latex }
+        let isOne = top.terms.length == 1 && top.terms[0].coefficient == Rational(1) && top.terms[0].factors.length == 0
+        let wrapped = top.terms.length > 1 && upper.length > 0 ? "\\left(${top.latex}\\right)" : top.latex
+        let above = isOne && upper.length > 0 ? upper : [wrapped] + upper
+        let hasDenominator = denominator.coefficient != Rational(1) || denominator.factors.length > 0
+        let below = (hasDenominator ? [denominator.latex] : []) + lower
+        let body = below.length == 0 ? above.joined(' ') : "\\frac{${above.joined(' ')}}{${below.joined(' ')}}"
+
+        return [(negative ? '-' : '+') + body]
+    }
+
+    /// The smallest positive monomial that clears the fractions and negative powers of a sum of plain terms:
+    /// 4a^3 for 2q/a - bp/a^2 + b^3/(4a^3).
+    denominatorMonomial: Term {
+        let mut den = 1
+        var lowest = Map<String, Factor<Expression>>()
+
+        for term in terms {
+            den = den / integerGcd(den, term.coefficient.den) * term.coefficient.den
+
+            for factor in term.factors {
+                if factor.exponent < Rational(0) {
+                    if let known = lowest.get(factor.key) {
+                        if factor.exponent < known.exponent { lowest.set(factor.key, factor) }
+                    } else {
+                        lowest.set(factor.key, factor)
+                    }
+                }
+            }
+        }
+
+        let factors = lowest.values.map { factor in Factor(base: factor.base, exponent: Rational(0) - factor.exponent) }
+
+        return Term(coefficient: Rational(den), factors: factors.sorted(by: { a, b in a.isBefore(b) }))
+    }
+
+    // MARK: canonical form
+
+    /// Merges like terms, drops zero ones and sorts.
+    static sum (of terms: Term[]) -> Expression {
+        var merged = Map<String, Term>()
+
+        for term in terms {
+            if let known = merged.get(term.signature) {
+                merged.set(term.signature, Term(coefficient: known.coefficient + term.coefficient, factors: known.factors))
+            } else {
+                merged.set(term.signature, term)
+            }
+        }
+
+        let kept = merged.values.filter { term in term.coefficient != Rational(0) }
+
+        return Expression(terms: kept.sorted(by: { a, b in a.isBefore(b) }))
+    }
+
+    /// coefficient * factors: equal bases merge, exponent 0 disappears, and a compound base that can simplify
+    /// (see Factor.isReducible) is multiplied in.
+    static product (_ coefficient: Rational, _ factors: Factor<Expression>[]) -> Expression {
+        if coefficient == Rational(0) { return Expression.zero }
+
+        let merged = Expression.merge(factors)
+
+        if let reduced = Expression.reducingSquares(coefficient, merged) { return reduced }
+        if let folded = Expression.foldRoots(coefficient, merged) { return folded }
+
+        let plain = merged.filter { factor in !factor.isReducible }.sorted(by: { a, b in a.isBefore(b) })
+        let head = Expression(terms: [Term(coefficient: coefficient, factors: plain)])
+
+        return merged.filter { factor in factor.isReducible }.reduce(head) { total, factor in total * factor.expanded }
+    }
+
+    /// A base with a square rule (see Factor.squareRule) to a power of 2 or more loses its even part: with c^2 = 1 - s^2,
+    /// c^5 is c (1 - s^2)^2. What is left has a power of 0 or 1 of that base, so each base ends up reduced once.
+    static reducingSquares (_ coefficient: Rational, _ factors: Factor<Expression>[]) -> Expression? {
+        for factor in factors {
+            guard factor.exponent.isInteger && factor.exponent.num >= 2, let rule = factor.squareRule else { continue }
+
+            let odd = factor.exponent.num % 2 == 1 ? [Factor(base: factor.base, exponent: Rational(1))] : []
+            let rest = factors.filter { other in other.key != factor.key } + odd
+
+            return rule.power(Rational(factor.exponent.num / 2)) * Expression.product(coefficient, rest)
+        }
+
+        return null
+    }
+
+    /// Two real roots multiply into one when their bases multiply to a monomial or a number: A^r * B^r = (A * B)^r
+    /// (always true for odd roots, and for even ones on positive numbers: sqrt(2) sqrt(3) = sqrt(6); e.g. the Cardano pair,
+    /// where U^(1/3) * V^(1/3) = (-p^3/27)^(1/3) = -p/3).
+    /// Different exponents split first: A^(2r) * B^r = (A * B)^r * A^r. Bases whose product stays a sum are left apart so
+    /// the output does not grow. Each fold removes one compound factor, so the rewriting ends.
+    static foldRoots (_ coefficient: Rational, _ factors: Factor<Expression>[]) -> Expression? {
+        for i in 0..<factors.length {
+            for j in (i + 1)..<factors.length {
+                if let shared = factors[i].sharedRoot(with: factors[j]) {
+                    if let bases = factors[i].baseProduct(with: factors[j]) {
+                        if bases.terms.length <= 1 { return foldPair(coefficient, factors, i, j, shared, bases.power(shared)) }
+
+                        // A sum that is an exact odd power of a polynomial: (A * B)^(1/3) = R when A * B = R^3.
+                        if shared.hasOddDenominator, let root = bases.exactRoot(shared.den) {
+                            return foldPair(coefficient, factors, i, j, shared, root.power(shared * Rational(shared.den)))
+                        }
+                    }
+                }
+            }
+        }
+
+        return null
+    }
+
+    /// The factors i and j replaced by (A * B)^shared and what is left of A and B, multiplied in.
+    static foldPair (_ coefficient: Rational, _ factors: Factor<Expression>[], _ i: Int, _ j: Int, _ shared: Rational, _ raised: Expression) -> Expression {
+        let leftovers = [
+            Factor(base: factors[i].base, exponent: factors[i].exponent - shared),
+            Factor(base: factors[j].base, exponent: factors[j].exponent - shared)
+        ]
+
+        let untouched = factors.filter { factor in factor.key != factors[i].key && factor.key != factors[j].key }
+
+        return raised * Expression.product(coefficient, untouched + leftovers)
+    }
+
+    /// The exact n-th root of a sum that is the n-th power of a polynomial, as in a long square root: the root of the
+    /// leading term, then each next term from the leading term of what is left. Nil when the root is not exact.
+    exactRoot (_ n: Int) -> Expression? {
+        guard terms.length > 1, let first = Expression(terms: [terms[0]]).monomialRoot(n) else { return null }
+
+        let scale = Expression.constant(Rational(n)) * first ** (n - 1)
+        let mut root = first
+
+        for _ in 0..<terms.length {
+            let rest = this - root ** n
+            if rest.terms.length == 0 { return root }
+
+            let next = Expression(terms: [rest.terms[0]]) / scale
+            guard next.terms.length == 1 else { return null }
+            root = root + next
+        }
+
+        return null
+    }
+
+    /// The n-th root of a one-term expression when it stays a number times plain variables: (-1/27 a^3 p^6)^(1/3) = -1/3 a p^2.
+    monomialRoot (_ n: Int) -> Expression? {
+        let root = power(Rational(1, n))
+        guard root.terms.length == 1 else { return null }
+
+        for factor in root.terms[0].factors {
+            switch factor.base {
+                case .variable(_) { continue }
+                case .compound(_) { return null }
+                case .maximum(_) { return null }
+                case .call(_, _) { return null }
+            }
+        }
+
+        return root
+    }
+
+    /// Adds the exponents of factors with the same base and drops the ones that cancel.
+    static merge (_ factors: Factor<Expression>[]) -> Factor<Expression>[] {
+        var merged = Map<String, Factor<Expression>>()
+
+        for factor in factors {
+            if let known = merged.get(factor.key) {
+                merged.set(factor.key, Factor(base: known.base, exponent: known.exponent + factor.exponent))
+            } else {
+                merged.set(factor.key, factor)
+            }
+        }
+
+        return merged.values.filter { factor in factor.exponent != Rational(0) }
+    }
+
+    // MARK: powers
+
+    /// This expression to a rational power. Integer powers of a sum expand, a one-term expression distributes the power,
+    /// numbers fold; what is left (a sum to a negative or fractional power) becomes a single compound factor.
+    power (_ exponent: Rational) -> Expression {
+        if exponent == Rational(0) { return Expression.constant(Rational(1)) }
+        if exponent == Rational(1) { return this }
+        if let value = rationalValue { return Expression.constantPower(value, exponent) }
+        if terms.length == 1 { return termPower(terms[0], exponent) }
+
+        return exponent.isInteger && exponent.num > 0 ? repeatedProduct(exponent.num) : compound(exponent)
+    }
+
+    /// A number to a rational power, exactly: an integer power folds, a root keeps only its perfect part:
+    /// (4/9)^(1/2) = 2/3, (-8)^(2/3) = 4, (-27/8)^(2/3) = 9/4, 808^(1/2) = 2 * 202^(1/2). A negative number to an even
+    /// denominator is not real, so (-4)^(1/2) stays symbolic (its whole part, as in (-4)^(3/2) = -4 * (-4)^(1/2), still folds).
+    static constantPower (_ value: Rational, _ exponent: Rational) -> Expression {
+        if value == Rational(0) { return exponent.num > 0 ? Expression.zero : Expression.radical(value, exponent) }
+        if exponent.isInteger { return Expression.constant(value.power(exponent.num)) }
+
+        let whole = exponent.floor
+
+        return Expression.constant(value.power(whole)) * Expression.constantRoot(value, exponent - Rational(whole))
+    }
+
+    /// value^fraction for 0 < fraction < 1. A positive number becomes perfect * rest^(1/n) with rest free of n-th powers.
+    static constantRoot (_ value: Rational, _ fraction: Rational) -> Expression {
+        if value < Rational(0) {
+            if !fraction.hasOddDenominator { return Expression.radical(value, fraction) }
+
+            // an odd root of a negative number is real, negative when the numerator is odd
+            let sign = fraction.num % 2 == 1 ? Rational(-1) : Rational(1)
+
+            return Expression.constant(sign) * Expression.constantRoot(-value, fraction)
+        }
+
+        let raised = value.power(fraction.num)
+        let n = fraction.den
+
+        // (A/B)^(1/n) = (A * B^(n-1))^(1/n) / B: an integer radicand, so equal radicals have equal bases and merge
+        if Double(raised.num) * Math.pow(Double(raised.den), Double(n - 1)) > 9007199254740991.0 {
+            let top = extractRoot(raised.num, n)
+            let bottom = extractRoot(raised.den, n)
+            let rest = Rational(top.rest, bottom.rest)
+
+            return Expression.product(Rational(top.root, bottom.root), rest == Rational(1) ? [] : [Expression.radicalFactor(rest, Rational(1, n))])
+        }
+
+        let extracted = extractRoot(raised.num * integerPower(raised.den, n - 1), n)
+        let coefficient = Rational(extracted.root, raised.den)
+
+        return Expression.product(coefficient, extracted.rest == 1 ? [] : [Expression.lowestRoot(extracted.rest, n)])
+    }
+
+    /// rest^(1/n) with the smallest index: 4^(1/4) = 2^(1/2), 8^(1/6) = 2^(1/2).
+    static lowestRoot (_ rest: Int, _ n: Int) -> Factor<Expression> {
+        let mut d = n
+
+        while d > 1 {
+            if n % d == 0 {
+                let whole = Math.round(Math.pow(Double(rest), 1.0 / Double(d)))
+
+                if integerPower(whole, d) == rest { return Expression.radicalFactor(Rational(whole), Rational(1, n / d)) }
+            }
+
+            d -= 1
+        }
+
+        return Expression.radicalFactor(Rational(rest), Rational(1, n))
+    }
+
+    /// Whether c^(1/n) is already in the form constantRoot gives: an integer free of perfect powers, or, when that integer
+    /// would not fit in a Double (constantRoot's large branch), a fraction whose numerator and denominator are both free
+    /// of perfect powers. Without that second case, constantRoot's own output counts as reducible and expands forever.
+    static isFoldedRoot (_ value: Rational, _ n: Int) -> Bool {
+        guard value > Rational(0) else { return false }
+
+        if Double(value.num) * Math.pow(Double(value.den), Double(n - 1)) > 9007199254740991.0 {
+            return extractRoot(value.num, n).root == 1 && extractRoot(value.den, n).root == 1
+        }
+
+        guard value.den == 1 else { return false }
+
+        let factor = Expression.lowestRoot(value.num, n)
+
+        return extractRoot(value.num, n).root == 1 && factor.exponent == Rational(1, n)
+    }
+
+    /// A number as the base of a compound factor.
+    static radicalFactor (_ value: Rational, _ exponent: Rational) -> Factor<Expression> {
+        Factor(base: Base.compound(expression: Expression.constant(value)), exponent: exponent)
+    }
+
+    static radical (_ value: Rational, _ exponent: Rational) -> Expression {
+        Expression.product(Rational(1), [Expression.radicalFactor(value, exponent)])
+    }
+
+    /// (c * f1^e1 * f2^e2)^r distributes: c^r * f1^(e1 r) * f2^(e2 r) (nested powers multiply their exponents).
+    /// - An integer r, or an odd denominator (a real root, odd on the whole real line): always sound, c may be negative
+    ///   ((-1/27 p^3)^(1/3) = -1/3 p).
+    /// - An even denominator: only the positive coefficient comes out (sqrt(4x) = 2 x^(1/2)) and a bare variable
+    ///   (x^e)^r multiplies exponents; (x^2)^(1/2) is |x|, not x, and sqrt(xy) is not sqrt(x) sqrt(y) for x, y < 0,
+    ///   so the rest stays one compound factor.
+    termPower (_ term: Term, _ exponent: Rational) -> Expression {
+        if exponent.isInteger || exponent.hasOddDenominator {
+            let scaled = term.factors.map { factor in Factor(base: factor.base, exponent: factor.exponent * exponent) }
+
+            return Expression.constantPower(term.coefficient, exponent) * Expression.product(Rational(1), scaled)
+        }
+
+        if term.coefficient > Rational(0) {
+            return Expression.constantPower(term.coefficient, exponent) * Expression.product(Rational(1), [evenRoot(of: term.factors, exponent)])
+        }
+
+        return compound(exponent)
+    }
+
+    /// The factor for (f1^e1 * ...)^r, r with an even denominator: a bare variable multiplies its exponent, anything else
+    /// is a compound base.
+    static evenRoot (of factors: Factor<Expression>[], _ exponent: Rational) -> Factor<Expression> {
+        if factors.length == 1 && factors[0].exponent == Rational(1) {
+            return Factor(base: factors[0].base, exponent: exponent)
+        }
+
+        let base = Expression(terms: [Term(coefficient: Rational(1), factors: factors)])
+
+        return Factor(base: Base.compound(expression: base), exponent: exponent)
+    }
+
+    repeatedProduct (_ count: Int) -> Expression {
+        let mut result = this
+
+        for _ in 1..<count { result = result * this }
+
+        return result
+    }
+
+    /// This whole expression as the base of one factor.
+    compound (_ exponent: Rational) -> Expression {
+        Expression(terms: [Term(coefficient: Rational(1), factors: [Factor(base: Base.compound(expression: this), exponent: exponent)])])
+    }
+
+    operator + (lhs: Expression, rhs: Expression) -> Expression { Expression.sum(of: lhs.terms + rhs.terms) }
+
+    operator - (lhs: Expression, rhs: Expression) -> Expression { lhs + -rhs }
+
+    prefix operator - (e: Expression) -> Expression {
+        Expression(terms: e.terms.map { term in Term(coefficient: -term.coefficient, factors: term.factors) })
+    }
+
+    operator * (lhs: Expression, rhs: Expression) -> Expression {
+        let products = lhs.terms.flatMap { a in
+            rhs.terms.flatMap { b in Expression.product(a.coefficient * b.coefficient, a.factors + b.factors).terms }
+        }
+
+        return Expression.sum(of: products)
+    }
+
+    operator / (lhs: Expression, rhs: Expression) -> Expression { lhs * rhs.power(Rational(-1)) }
+
+    // A Rational mixes with an expression through these operators: a cast declared on Rational (imported from rational.ht)
+    // type-checks but is not applied at run time.
+    operator + (lhs: Rational, rhs: Expression) -> Expression { Expression.constant(lhs) + rhs }
+    operator + (lhs: Expression, rhs: Rational) -> Expression { lhs + Expression.constant(rhs) }
+    operator - (lhs: Rational, rhs: Expression) -> Expression { Expression.constant(lhs) - rhs }
+    operator - (lhs: Expression, rhs: Rational) -> Expression { lhs - Expression.constant(rhs) }
+    operator * (lhs: Rational, rhs: Expression) -> Expression { Expression.constant(lhs) * rhs }
+    operator * (lhs: Expression, rhs: Rational) -> Expression { lhs * Expression.constant(rhs) }
+    operator / (lhs: Rational, rhs: Expression) -> Expression { Expression.constant(lhs) / rhs }
+    operator / (lhs: Expression, rhs: Rational) -> Expression { lhs / Expression.constant(rhs) }
+
+    operator ** (lhs: Expression, rhs: Rational) -> Expression { lhs.power(rhs) }
+
+    operator ** (lhs: Expression, rhs: Int) -> Expression { lhs.power(Rational(rhs)) }
+
+    degree (in x: Variable) -> Int? {
+        let mut highest = 0
+
+        for term in terms {
+            guard let power = term.degree(in: x.name) else { return null }
+
+            highest = Math.max(highest, power)
+        }
+
+        return highest
+    }
+
+    coefficient (of x: Variable, power n: Int) -> Expression {
+        Expression.sum(of: terms.compactMap { term in term.dividing(x.name, power: n) })
+    }
+
+    coefficients (in x: Variable) -> Expression[] {
+        guard let highest = degree(in: x) else { return [] }
+
+        return (0..<(highest + 1)).map { n in coefficient(of: x, power: n) }
+    }
+
+    numericValue (with values: Map<String, Double>) throws -> Double {
+        let mut total = 0.0
+
+        for term in terms {
+            total += try term.numericValue(with: values)
+        }
+
+        return total
+    }
+
+    /// A fast numeric version of this expression, built once and called many times: compiled(for: [x, y]) gives f, and
+    /// f([1.5, 2]) is the value at x = 1.5, y = 2 (the values come in the order of the variables).
+    /// Variables become array reads, each distinct compound base (a norm, a root) is computed once per call, small powers
+    /// become products and 1/2, 1/3 become sqrt, cbrt. Throws when the expression depends on a variable not listed.
+    compiled (for variables: Variable[]) throws -> (Double[]) -> Double {
+        var compiler = NumericCompiler(variables)
+        let body = try compiler.sum(this)
+        let steps = compiler.steps.values
+        let inputs = compiler.stepInputs.values
+        let count = steps.length
+
+        if count == 0 {
+            return { values in
+                var v = values
+                var s = values
+
+                return body(&v, &s)
+            }
+        }
+
+        // The slots stay between calls: a step is computed again only when a variable it depends on (through the steps
+        // it reads) changed since the previous call, so what depends on the time alone is computed once per frame.
+        // The steps to run are worked out for each pattern of changed variables (bit i is the i-th variable) beforehand.
+        let n = Math.min(variables.length, maxCachedInputs)
+        let weights = (0..<n).map { i in integerPower(2, i) }
+        let plans = (0..<integerPower(2, n)).map { pattern in NumericCompiler.plan(inputs, pattern, weights) }
+        let mut slots: Double[] = steps.map { _ in 0.0 }
+        // NaN differs from everything: the first call computes every step
+        let mut previous: Double[] = variables.map { _ in Math.sqrt(-1.0) }
+
+        return { input in
+            var values = input
+            let mut pattern = 0
+
+            for i in 0..<n {
+                let value = values[i]
+
+                if value != previous[i] {
+                    pattern += weights[i]
+                    previous[i] = value
+                }
+            }
+
+            for i in plans[pattern] {
+                let step = steps[i]
+
+                slots[i] = step(&values, &slots)
+            }
+
+            return body(&values, &slots)
+        }
+    }
+
+    /// This expression with x replaced by value, simplified: poly.evaluate(x, at: root).
+    evaluate (_ x: Variable, at value: Expression) -> Expression { substituting(x.name, value).simplified }
+
+    /// Each variable named in values replaced, one after the other, the others kept. constantValue turns a result
+    /// with no variable left into a Double.
+    evaluate (with values: Map<String, Expression>) -> Expression {
+        let mut result = this
+
+        for (name, value) in values {
+            result = result.substituting(name, value)
+        }
+
+        return result.simplified
+    }
+
+    /// The same with labeled arguments: poly.evaluate(a: 4, x: root).constantValue.
+    evaluate (**values: Expression) -> Expression { evaluate(with: values) }
+
+    /// The first compound factor this expression divides by, nil when there is none.
+    denominatorFactor: Factor<Expression>? {
+        for term in terms {
+            for factor in term.factors {
+                switch factor.base {
+                    case .variable(_) { continue }
+                    case .compound(_) { if factor.exponent < Rational(0) { return factor } }
+                    case .maximum(_) { if factor.exponent < Rational(0) { return factor } }
+                    case .call(_, _) { if factor.exponent < Rational(0) { return factor } }
+                }
+            }
+        }
+
+        return null
+    }
+
+    /// Zero when this expression is zero once its compound denominators are cleared (E = 0 when E * Z^k = 0, Z != 0
+    /// wherever E is defined), else this expression unchanged.
+    simplifiedZero: Expression {
+        let mut cleared = this
+
+        for _ in 0..<8 {
+            if cleared.terms.length == 0 { return Expression.zero }
+            guard let factor = cleared.denominatorFactor else { return this }
+            cleared = cleared * Expression.product(Rational(1), [Factor(base: factor.base, exponent: Rational(0) - factor.exponent)])
+        }
+
+        return this
+    }
+
+    /// This expression simplified: zero when it clears to zero, and a number when nothing but numbers are left and
+    /// its numeric value points to a fraction q that this - q clears to zero for (a guess, then an exact proof):
+    /// (4w^4 + 48w^3 + 49w^2 + 67w).simplified = 67 for a root w of 4x^4 + 48x^3 + 49x^2 + 67x - 67.
+    simplified: Expression {
+        let zero = simplifiedZero
+        if zero.terms.length == 0 || terms.length <= 1 || variables.length > 0 { return zero }
+        guard let value = constantValue, let guess = Expression.nearestFraction(value) else { return this }
+
+        return (this - Expression.constant(guess)).simplifiedZero.terms.length == 0 ? Expression.constant(guess) : this
+    }
+
+    /// The fraction with a denominator up to 10000 closest to value, from its continued fraction; nil when none is
+    /// within 1e-9 (relative), or value is not a finite number.
+    static nearestFraction (_ value: Double) -> Rational? {
+        guard Math.abs(value) < 1000000000000.0 else { return null }
+
+        let mut x = value
+        let mut h0 = 0
+        let mut h1 = 1
+        let mut k0 = 1
+        let mut k1 = 0
+
+        for _ in 0..<25 {
+            let a = Math.floor(x)
+            let h = a * h1 + h0
+            let k = a * k1 + k0
+            if k > 10000 { return null }
+            if Math.abs(Double(h) / Double(k) - value) <= 0.000000001 * Math.max(1.0, Math.abs(value)) { return Rational(h, k) }
+            if x == Double(a) { return null }
+
+            x = 1.0 / (x - Double(a))
+            h0 = h1
+            h1 = h
+            k0 = k1
+            k1 = k
+        }
+
+        return null
+    }
+
+    /// Identifies the expression: equal keys, equal expressions.
+    key: String {
+        if let known = cachedKey.value { return known }
+
+        let made = terms.map { term in "${term.coefficient}*${term.signature}" }.joined('+')
+        cachedKey.value = made
+
+        return made
+    }
+
+    /// Provably >= 0: every term is a non-negative number times non-negative factors (see Factor.isNonNegative), or
+    /// with no variable left, a value clearly above 0.
+    isNonNegative: Bool {
+        let proved = terms.every { term in term.coefficient >= Rational(0) && term.factors.every { factor in factor.isNonNegative } }
+        if proved || variables.length > 0 { return proved }
+        guard let value = constantValue else { return false }
+
+        return value > 0.000000001 * Math.max(1.0, Math.abs(value))
+    }
+
+    // MARK: shared subexpressions
+
+    /// The expression in LaTeX with the sums it repeats inside powers named, innermost first: one line per name
+    /// (A = …), then the expression written with them. Only the display changes. The defined variables it uses
+    /// (see Variable.defining) come first, one line each.
+    namedLatex: String { "\\begin{gathered}${namedLatexLines.joined(' \\\\ ')}\\end{gathered}" }
+
+    /// namedLatex as an array, one formula per line (print each with a LATEX: prefix for texshow). Every line but the last
+    /// is a definition, name = value, whose value uses only the free variables and the names defined above it: the
+    /// defined variables (vector dot products included) are numbered k_{1}, k_{2}, … in that order, so that the lines can
+    /// be computed one after the other as they are.
+    namedLatexLines: String[] {
+        let kept = Variable.latexKeepsNames
+        Variable.latexKeepsNames = true
+        for (name, i) in definedNames.enumerated { Variable.latexNumbers.set(name, i + 1) }
+        let lines = namedLatexWithNames
+        Variable.latexNumbers = Map<String, Int>()
+        Variable.latexKeepsNames = kept
+
+        return lines
+    }
+
+    namedLatexWithNames: String[] {
+        let mut body = this
+        let mut lines = definedNames.map { name in "${latexName(name)} = ${Variable.definitions.get(name)!.latex}" }
+        let mut index = 0
+
+        while let repeated = body.repeatedBase {
+            let mut name = Expression.shortName(index)
+            index += 1
+
+            while body.variables.contains(name) {
+                name = Expression.shortName(index)
+                index += 1
+            }
+
+            lines = lines + ["$name = ${repeated.latex}"]
+            body = body.naming(repeated.key, name)
+        }
+
+        return lines + [body.latex]
+    }
+
+    /// A, B, …, Z, then A1, B1, …
+    static shortName (_ index: Int) -> String {
+        let letter = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('')[index % 26]
+
+        return index < 26 ? letter : "$letter${index / 26}"
+    }
+
+    /// The smallest sum that is the base of a power more than once, nil when none is.
+    repeatedBase: Expression? {
+        var counts = Map<String, Int>()
+        var bases = Map<String, Expression>()
+        collectBases(&counts, &bases)
+
+        let mut best: Expression? = null
+
+        for (key, count) in counts {
+            if count > 1, let base = bases.get(key) {
+                if let known = best {
+                    if base.description.length < known.description.length { best = base }
+                } else {
+                    best = base
+                }
+            }
+        }
+
+        return best
+    }
+
+    /// Counts, by key, the sums that are bases of powers, at any depth.
+    collectBases (_ counts: &Map<String, Int>, _ bases: &Map<String, Expression>) {
+        for term in terms {
+            for factor in term.factors {
+                switch factor.base {
+                    case .variable(_) { continue }
+                    case .compound(let expression) {
+                        if expression.terms.length > 1 {
+                            counts.set(expression.key, (counts.get(expression.key) ?? 0) + 1)
+                            bases.set(expression.key, expression)
+                        }
+
+                        expression.collectBases(&counts, &bases)
+                    }
+                    case .maximum(let operands) { for operand in operands { operand.collectBases(&counts, &bases) } }
+                    case .call(_, let argument) { argument.collectBases(&counts, &bases) }
+                }
+            }
+        }
+    }
+
+    /// The expression with the compound bases equal to key written as the variable name.
+    naming (_ key: String, _ name: String) -> Expression {
+        Expression(terms: terms.map { term in term.naming(key, name) })
+    }
+
+    // MARK: max
+
+    /// max(a, b, ...), simplified: nested maxima flatten, an operand another one provably dominates goes
+    /// (max(x + 1, x + 3) = x + 3, max(x^2, -1) = x^2), the terms all operands share come out
+    /// (max(a + b, a + c) = a + max(b, c)) and so does a non-negative common factor (max(a b, a c) = a max(b, c) for a > 0).
+    static maximum (of operands: Expression[]) -> Expression {
+        let kept = Expression.undominated(operands)
+        if kept.length == 1 { return kept[0] }
+
+        let common = Expression.commonTerms(kept)
+        if common.terms.length > 0 { return common + Expression.maximum(of: kept.map { operand in operand - common }) }
+
+        if let scale = Expression.commonFactor(kept), scale.isNonNegative {
+            return scale * Expression.maximum(of: kept.map { operand in operand / scale })
+        }
+
+        if let grouped = Expression.groupedPair(kept) { return Expression.maximum(of: grouped) }
+
+        let sorted = kept.sorted(by: { a, b in a.key < b.key })
+
+        return Expression(terms: [Term(coefficient: Rational(1), factors: [Factor(base: Base.maximum(operands: sorted), exponent: Rational(1))])])
+    }
+
+    // MARK: functions
+
+    /// A function applied to an expression, simplified for sin and cos: sin(0) = 0, cos(0) = 1, and the odd or even
+    /// symmetry takes the sign out of the argument (sin(-x) = -sin(x), cos(y - x) = cos(x - y)). Other functions
+    /// (arccos) are kept as they are.
+    static applying (_ functionName: String, to argument: Expression) -> Expression {
+        let isTrigonometric = functionName == 'sin' || functionName == 'cos'
+
+        if isTrigonometric && argument.terms.length == 0 { return Expression.constant(Rational(functionName == 'cos' ? 1 : 0)) }
+
+        if isTrigonometric && argument.terms[0].coefficient < Rational(0) {
+            let flipped = Expression.applying(functionName, to: -argument)
+
+            return functionName == 'sin' ? -flipped : flipped
+        }
+
+        return Expression(terms: [Term(coefficient: Rational(1), factors: [Factor(base: Base.call(name: functionName, argument: argument), exponent: Rational(1))])])
+    }
+
+    /// Provably a >= b: a - b is non-negative. Two defined variables (see Variable.defining) are also compared by their
+    /// values, one level down: k2 - k1 is the square root the two roots (-s - sqrt(d)) / 2 and (-s + sqrt(d)) / 2 differ by.
+    static dominates (_ a: Expression, _ b: Expression) -> Bool {
+        if (a - b).isNonNegative { return true }
+
+        guard let valueA = a.definitionValue, let valueB = b.definitionValue else { return false }
+
+        return (valueA - valueB).isNonNegative
+    }
+
+    /// The value of this expression when it is a defined variable alone (with a coefficient): -k1 is -(its definition).
+    definitionValue: Expression? {
+        guard terms.length == 1 && terms[0].factors.length == 1 && terms[0].factors[0].exponent == Rational(1) else { return null }
+
+        switch terms[0].factors[0].base {
+            case .variable(let name) {
+                guard let definition = Variable.definitions.get(name) else { return null }
+
+                return terms[0].coefficient * definition
+            }
+            case .compound(_) { return null }
+            case .maximum(_) { return null }
+            case .call(_, _) { return null }
+        }
+    }
+
+    /// The operands of a max with nested maxima flattened and the ones another operand is provably above removed.
+    static undominated (_ operands: Expression[]) -> Expression[] {
+        let mut kept: Expression[] = []
+
+        let flattened = operands.flatMap { operand in operand.maximumArguments }
+
+        for operand in flattened {
+            if kept.every({ other in !Expression.dominates(other, operand) }) {
+                kept = kept.filter { other in !Expression.dominates(operand, other) } + [operand]
+            }
+        }
+
+        return kept
+    }
+
+    /// With three or more operands, the two that share the most terms (or else a non-negative, non-constant factor)
+    /// are maxed together first: max(a + b, a + c, d) = max(a + max(b, c), d), max(ab, ac, d) = max(a max(b, c), d).
+    /// Nil when no pair shares anything. Each grouping removes an operand, so the rewriting ends.
+    static groupedPair (_ operands: Expression[]) -> Expression[]? {
+        guard operands.length > 2 else { return null }
+
+        let mut best = 0
+        let mut first = 0
+        let mut second = 0
+
+        for i in 0..<operands.length {
+            for j in (i + 1)..<operands.length {
+                let score = Expression.sharing(operands[i], operands[j])
+
+                if score > best {
+                    best = score
+                    first = i
+                    second = j
+                }
+            }
+        }
+
+        guard best > 0 else { return null }
+
+        let mut rest: Expression[] = []
+
+        for k in 0..<operands.length {
+            if k != first && k != second { rest = rest + [operands[k]] }
+        }
+
+        return rest + [Expression.maximum(of: [operands[first], operands[second]])]
+    }
+
+    /// How much two operands of a max share: twice their common terms, or 1 for a non-negative common factor with a
+    /// variable or root in it.
+    static sharing (_ a: Expression, _ b: Expression) -> Int {
+        let common = Expression.commonTerms([a, b]).terms.length
+        if common > 0 { return 2 * common }
+
+        guard let scale = Expression.commonFactor([a, b]) else { return 0 }
+
+        return scale.isNonNegative && scale.terms.length == 1 && scale.terms[0].factors.length > 0 ? 1 : 0
+    }
+
+    /// The operands when this expression is exactly a max, else itself alone.
+    maximumArguments: Expression[] {
+        guard terms.length == 1 && terms[0].coefficient == Rational(1) && terms[0].factors.length == 1 else { return [this] }
+
+        let factor = terms[0].factors[0]
+        guard factor.exponent == Rational(1) else { return [this] }
+
+        switch factor.base {
+            case .maximum(let operands) { return operands }
+            case .variable(_) { return [this] }
+            case .compound(_) { return [this] }
+            case .call(_, _) { return [this] }
+        }
+    }
+
+    /// The terms every expression has, with the same coefficient.
+    static commonTerms (_ expressions: Expression[]) -> Expression {
+        let shared = expressions[0].terms.filter { term in
+            expressions.every { expression in expression.terms.every({ other in other.coefficient != term.coefficient || other.signature != term.signature }) == false }
+        }
+
+        return Expression(terms: shared)
+    }
+
+    /// The largest monomial dividing every term of every expression: the gcd of the coefficients (positive) times each
+    /// factor all terms have, to its smallest exponent. Nil when it is 1.
+    static commonFactor (_ expressions: Expression[]) -> Expression? {
+        let terms = expressions.flatMap { expression in expression.terms }
+        guard terms.length > 0 else { return null }
+
+        let mut top = 0
+        let mut bottom = 1
+
+        for term in terms {
+            top = integerGcd(top, term.coefficient.num)
+            bottom = bottom / integerGcd(bottom, term.coefficient.den) * term.coefficient.den
+        }
+
+        let factors = terms[0].factors.compactMap { factor in Expression.smallestPower(of: factor, in: terms) }
+        let scale = Expression.product(Rational(top, bottom), factors)
+        let isOne = scale.terms.length == 1 && scale.terms[0].coefficient == Rational(1) && scale.terms[0].factors.length == 0
+
+        return isOne ? null : scale
+    }
+
+    /// The factor's base to the smallest exponent it has across the terms, nil when a term lacks it.
+    static smallestPower (of factor: Factor<Expression>, in terms: Term[]) -> Factor<Expression>? {
+        let mut exponent = factor.exponent
+
+        for term in terms {
+            let own = term.factors.filter { other in other.key == factor.key }
+            if own.length == 0 { return null }
+            if own[0].exponent < exponent { exponent = own[0].exponent }
+        }
+
+        return Factor(base: factor.base, exponent: exponent)
+    }
+
+    /// The largest monomial dividing every term (see commonFactor), nil when it is 1; written without multiplying
+    /// expressions, so that LaTeX can use it.
+    commonMonomial: Term? {
+        guard terms.length > 0 else { return null }
+
+        let mut top = 0
+        let mut bottom = 1
+
+        for term in terms {
+            top = integerGcd(top, term.coefficient.num)
+            bottom = bottom / integerGcd(bottom, term.coefficient.den) * term.coefficient.den
+        }
+
+        let factors = terms[0].factors.compactMap { factor in Expression.smallestPower(of: factor, in: terms) }
+        let coefficient = Rational(top, bottom)
+
+        return coefficient == Rational(1) && factors.length == 0 ? null : Term(coefficient: coefficient, factors: factors)
+    }
+
+    /// The same, by variable name (used by Factor, which only knows names).
+    substituting (_ name: String, _ value: Expression) -> Expression {
+        terms.reduce(Expression.zero) { total, term in total + term.substituting(name, value) }
+    }
+
+    /// The polynomial in x with its coefficients that are composite (and not plain numbers) written as defined
+    /// variables, nil when there is none.
+    namedCoefficients (in x: Variable) -> Expression? {
+        let cs = coefficients(in: x)
+
+        guard !cs.every({ c in !c.isComposite || c.variables.length == 0 }) else { return null }
+
+        let mut named = Expression.zero
+
+        for (c, power) in cs.enumerated {
+            let coefficient = c.isComposite && c.variables.length > 0 ? Variable.defining(c) : c
+
+            named = named + coefficient * x ** power
+        }
+
+        return named
+    }
+
+    /// Worth naming: more than one term, or a factor other than a variable to an integer power.
+    isComposite: Bool { terms.length > 1 || (terms.length == 1 && !terms[0].factors.every { factor in factor.isVariable }) }
+
+    // MARK: defined variables
+
+    /// The defined variables this expression uses, at any depth, each after the ones its own value uses.
+    definedNames: String[] {
+        var order = Map<String, Int>()
+        collectDefined(&order)
+
+        let mut names: String[] = []
+
+        for (name, _) in order { names.push(name) }
+
+        return names
+    }
+
+    collectDefined (_ order: &Map<String, Int>) {
+        for term in terms {
+            for factor in term.factors {
+                switch factor.base {
+                    case .variable(let name) {
+                        if let definition = Variable.definitions.get(name), !order.has(name) {
+                            definition.collectDefined(order)
+                            order.set(name, 0)
+                        }
+                    }
+                    case .compound(let expression) { expression.collectDefined(order) }
+                    case .maximum(let operands) { for operand in operands { operand.collectDefined(order) } }
+                    case .call(_, let argument) { argument.collectDefined(order) }
+                }
+            }
+        }
+    }
+
+    /// The whole formula as text, nothing expanded: one line per defined variable it uses ($k1 = …), then the expression.
+    namedDescription: String[] {
+        definedNames.map { name in "${displayName(name)} = ${Variable.definitions.get(name)!.description}" } + [description]
+    }
+
+    /// This expression as a defined variable when a name is shorter than what it stands for (see worthNaming), else itself.
+    /// The number in front stays outside, so that a and -2a are one name: named(2a + 2b) = 2 * k, named(-a - b) = -k.
+    named: Expression {
+        guard worthNaming else { return this }
+
+        let scale = content
+        let core = this / scale
+
+        return core.worthNaming ? scale * Variable.defining(core) : this
+    }
+
+    /// The gcd of the numerators over the lcm of the denominators of the coefficients, negative when the first one is.
+    content: Rational {
+        let mut top = 0
+        let mut bottom = 1
+
+        for term in terms {
+            top = integerGcd(top, term.coefficient.num)
+            bottom = bottom / integerGcd(bottom, term.coefficient.den) * term.coefficient.den
+        }
+
+        return Rational(terms[0].coefficient.num < 0 ? -top : top, bottom)
+    }
+
+    /// Whether the squares of the components add up to 1 once the defined variables are written out.
+    static hasUnitNorm (_ components: Expression[]) -> Bool {
+        components.reduce(Expression.zero) { total, component in total + component ** 2 }.inlined.rationalValue == Rational(1)
+    }
+
+    /// Depends on a variable, and is a sum or a product of several factors that do: a vector's dot product or norm,
+    /// not a number, a bare variable, or one function call times numbers.
+    worthNaming: Bool {
+        guard variables.length > 0 && !isAffineInOneVariable else { return false }
+
+        return terms.length > 1 || isMaximum || terms[0].factors.filter { factor in factor.dependsOnVariables }.length > 1
+    }
+
+    /// a * v + b with a, b numbers and v one variable (defined or not): as short as a name, never worth one.
+    isAffineInOneVariable: Bool {
+        let varying = terms.filter { term in term.factors.length > 0 }
+
+        return varying.length <= 1 && varying.every { term in term.factors.length == 1 && term.factors[0].isVariable && term.factors[0].exponent == Rational(1) }
+    }
+
+    /// Exactly a max(...) of several operands, a long thing to write more than once.
+    isMaximum: Bool {
+        guard terms.length == 1 && terms[0].factors.length == 1 && terms[0].factors[0].exponent == Rational(1) else { return false }
+
+        switch terms[0].factors[0].base {
+            case .maximum(_) { return true }
+            case .variable(_) { return false }
+            case .compound(_) { return false }
+            case .call(_, _) { return false }
+        }
+    }
+
+    /// The defined variables whose value uses the variable, at any depth, replaced by their value; the ones that do not
+    /// stay named. Anything that reads the structure of this expression in the variable (degree, coefficients) starts here.
+    inlining (_ name: String) -> Expression {
+        let dependent = definedNames.filter { defined in Variable.definitions.get(defined)!.variables.contains(name) }
+
+        if dependent.length == 0 { return this }
+
+        var done = Map<String, Expression>()
+
+        return inlining(name, &done)
+    }
+
+    /// inlining(_:) with the values already written out, by defined name.
+    inlining (_ name: String, _ done: &Map<String, Expression>) -> Expression {
+        guard variables.contains(name) else { return this }
+
+        return terms.reduce(Expression.zero) { total, term in total + term.inlining(name, &done) }
+    }
+
+    /// The expression with every defined variable replaced by its value: one literal formula, which can be huge.
+    inlined: Expression {
+        let names = definedNames
+        let mut result = this
+        let mut i = names.length - 1
+
+        while i >= 0 {
+            result = result.substituting(names[i], Variable.definitions.get(names[i])!)
+            i -= 1
+        }
+
+        return result
+    }
+
+    private reduce* (for x: Variable) throws {
+        let X = Variable.new('X')
+        let U = Variable.new('U')
+        let V = Variable.new('V')
+        let nx = X * U + V
+
+        guard let n = degree(in: x) else { throw Error('Cannot solve for a non-polynomial expression') }
+
+        // divided by the leading coefficient, X^n has coefficient 1 with U = 1 (no n-th root of it), and X^(n-1)
+        // disappears: the depressed form the degree's own branch solves
+        let reduced = evaluate(x, nx) / coefficient(x, n)
+        let u = Expression.constant(Rational(1))
+        let v, = try reduced.coefficient(X, n - 1).evaluate(U, u).solve(V)
+
+        let reduced_ = reduced.evaluate(U, u).evaluate(V, v)
+        let nx_ = nx.evaluate(U, u).evaluate(V, v) - x
+
+        for X_root in try reduced_.solve(X) {
+            yield* try nx_.evaluate(X, X_root).solve(x)
+        }
+    }
+
+    /// The roots of this = 0 in x, symbolic when the coefficients are. A root that is not real is NaN once evaluated.
+    /// Order: a quadratic gives (-b + sqrt) / 2a first; a cubic gives a Cardano root then the largest root in
+    /// trigonometric form, whichever is real (the other is NaN: only the largest of three real roots is found); a quartic
+    /// gives two pairs, each ascending (-sqrt first), and with four real roots the first pair holds the two smallest roots
+    /// and the second the two largest, so the four come out ascending (with two real roots the real pair is either one).
+    /// Big coefficients are named first (see Variable.defining): the methods then work on short names, and the roots
+    /// stay a few lines long instead of growing with every substitution.
+    solve* (for x: Variable) throws {
+        // the defined variables that use x are part of the polynomial
+        yield* try inlining(x.name).solveFlat(for: x)
+    }
+
+    /// solve(for:) on an expression whose defined variables are all free of x.
+    private solveFlat* (for x: Variable) throws {
+        guard let highest = degree(in: x) else { throw Error('Cannot solve for a non-polynomial expression') }
+
+        if highest <= 0 {
+            throw Error('Cannot solve for constant polynomials')
+        }
+
+        let cs = coefficients(in: x)
+
+        if let named = namedCoefficients(in: x) {
+            yield* try named.solve(for: x)
+        }
+
+        else if (1..<highest).every({ cs[$0].terms.length == 0 }) {
+            let ratio = -cs[0] / cs[highest]
+            let root = ratio ** Rational(1, highest)
+
+            if highest % 2 == 1 {
+                yield root
+            }
+
+            else {
+                if let value = ratio.constantValue, value < 0 {
+                    throw Error('Polynomial does not have real roots')
+                }
+
+                yield root
+
+                // x^n = 0 has the single root 0.
+                if ratio.terms.length != 0 { yield -root }
+            }
+        }
+
+        else if highest == 2 {
+            let [c, b, a] = coefficients(in: x)
+            let delta = b**2 - 4*a*c
+
+            if let value = delta.constantValue, value < 0 {
+                throw Error('Polynomial does not have real roots')
+            }
+
+            let root = delta ** Rational(1, 2)
+
+            yield (-b + root) / (2*a)
+            yield (-b - root) / (2*a)
+        }
+
+        else if highest == 3 {
+            if coefficient(of: x, power: highest)?.constantValue == 1. && coefficient(of: x, power: highest - 1)?.constantValue == 0. {
+                let p = coefficient(of: x, power: 1)
+                let q = coefficient(of: x, power: 0)
+
+                let V = try {
+                    let V = Variable.new()
+
+                    let eq = V**2 + q*V - Rational(1,27)*p**3
+
+                    return (try eq.solve(for: V)).next()!
+                }()
+
+                let U = -q - V
+
+                let u = U ** Rational(1, 3)
+                let v = V ** Rational(1, 3)
+
+                // Two candidates, one of them NaN (a complex radical), as for the roots of a quadratic: with one real
+                // root Cardano's u + v (NaN with three real roots: negative discriminant); with three real roots (p < 0)
+                // the largest one in trigonometric form 2 sqrt(-p/3) cos(arccos(3q / 2p sqrt(-3/p)) / 3) (NaN, an
+                // arccos outside -1...1, with one real root). The other two real roots are not given.
+                let radius = 2 * (-p / 3) ** Rational(1, 2)
+                let angle = acos(3 * q / (2 * p) * (-3 / p) ** Rational(1, 2)) / 3
+
+                yield u + v
+                yield radius * cos(angle)
+            }
+
+            else {
+                yield* try reduce(x)
+            }
+        }
+
+        else if highest == 4 {
+            if coefficient(of: x, power: highest)?.constantValue == 1. && coefficient(of: x, power: highest - 1)?.constantValue == 0. {
+                let p = coefficient(of: x, power: 2)
+                let q = coefficient(of: x, power: 1)
+                let r = coefficient(of: x, power: 0)
+
+                let S2 = Variable.new('s2')
+                let eq_s2 = S2**3 + 2*p*S2**2 + (p**2 - 4*r) * S2 - q**2
+
+                // [one real root (Cardano), the largest of three real roots (trigonometric)], the other one NaN
+                let resolvent = (try eq_s2.solve(S2)).array
+                let (single, largest) = (resolvent[0], resolvent[1])
+
+                // (X^2 + s X + t)(X^2 - s X + v) with t + v = s2 + p, t v = r and s (v - t) = q, so s = q / w with
+                // w = v - t and w^2 = (s2 + p)^2 - 4 r = q^2 / s2. Not s = sqrt(s2) and q / s: when q is near 0, s2 is the
+                // cubic's near-zero root, which comes out as rounding noise (even negative), so sqrt(s2) was NaN or off
+                // by orders of magnitude, on every pixel of the biquadratic family (q = 0) and on its neighbors.
+                // With three real resolvent roots the largest is used: with four real quartic roots it is
+                // (r3 + r4 - r1 - r2)^2, far from 0, so s = sqrt(s2) > 0 and w = q / s are exact (even for q ~ 1e-9), and
+                // the pairs are the two smallest roots (sum -s) and the two largest. With a single real root it may be the
+                // near-zero one, so w comes from its square and s = q / w. max skips the NaN of the form that does not
+                // apply. (With no real quartic root and q ~ 0 the largest root is rounding noise: a rare false root.)
+                let wSingle = ((single + p)**2 - 4*r) ** Rational(1, 2)
+                let sLargest = largest ** Rational(1, 2)
+
+                let w = max(wSingle, q / sLargest)
+                let s = max(q / wSingle, sLargest)
+
+                let u = -s
+                let t = (s**2 + p - w) / 2
+                let v = (s**2 + p + w) / 2
+
+                let X = Variable.new('X')
+
+                // each quadratic's roots ascending: the first root of the pair is the smaller
+                for factor in [X**2 + s*X + t, X**2 + u*X + v] {
+                    let pair = (try factor.solve(X)).array
+
+                    yield pair[1]
+                    yield pair[0]
+                }
+            } else {
+                yield* try reduce(x)
+            }
+        }
+
+        else {
+            throw Error('Degree 5 and above are not supported')
+        }
+    }
+}
+
+/// Variable('x') is the variable named x; Variable.new() is a variable whose name was never used before.
+/// Fresh names are $0, $1, ...; a user-written name starting with '$' gets one more '$' ($0 becomes $$0), so it never collides.
+/// How a variable name prints: a fresh variable shows its debug name ($a, or $3 without one), an escaped $x shows $x.
+func displayName (_ name: String) -> String {
+    if let shown = Variable.displays.get(name) { return shown.text }
+    if !name.startsWith('$') { return name }
+    if name.startsWith("\$\$") { return name.dropFirst() }
+
+    let id = name.split(':')[0]
+    return id.length == name.length ? name : "\$${name.dropFirst(id.length + 1)}"
+}
+
+/// A variable name in LaTeX: x, \mathrm{rate}, an intermediate one (Variable.defining's kN) as k_{N}, and another fresh or
+/// escaped one ($X) with a tilde: \tilde{X}.
+func latexName (_ name: String) -> String {
+    if let number = Variable.latexNumbers.get(name) { return "k_{${number}}" }
+    if let own = Variable.displays.get(name) { return own.latex }
+
+    let shown = displayName(name)
+    let marked = shown.startsWith("\$")
+    let plain = marked ? shown.dropFirst() : shown
+    if marked && plain.startsWith('k') && Variable.definitions.get(name) != null { return "k_{${plain.dropFirst()}}" }
+    let text = plain.length == 1 ? plain : "\\mathrm{${plain}}"
+
+    return marked ? "\\tilde{${text}}" : text
+}
+
+/// How a defined variable is written: in LaTeX (\left(\vec{a} \cdot \vec{b}\right)) and as text ((a•b)).
+/// normLatex: for a squared norm (latex ‖v‖²), the norm ‖v‖ alone, so its powers read ‖v‖⁴ rather than ‖v‖²².
+export struct VariableDisplay {
+    let latex: String
+    let text: String
+    let normLatex: String?
+}
+
+export struct Variable: Printable, Equatable {
+    let name: String
+
+    static let mut freshVariableCount = 0
+
+    /// fresh is only for Variable.new(): the name is used as it is instead of being escaped.
+    /// The variables declared positive (Variable('a', positive: true)), which max can factor out.
+    static var positiveNames = Set<String>()
+
+    /// The expressions behind the defined variables, by name (see Variable.defining(_:)).
+    static var definitions = Map<String, Expression>()
+    /// The writing of the defined variables that have their own, by name (see Variable.defining).
+    static var displays = Map<String, VariableDisplay>()
+    /// The defined variable already standing for an expression, by the expression's key.
+    static var definedKeys = Map<String, String>()
+    static let mut definitionCount = 0
+    /// Expression.latex writes a defined variable as its value (fully unwrapped); namedLatex sets this to keep the names.
+    static let mut latexKeepsNames = false
+    /// While namedLatex runs: the number each defined variable it writes is shown with (k_{n}).
+    static let mut latexNumbers = Map<String, Int>()
+    /// The unwrapped LaTeX of each defined variable, by name: a value used many times is written once.
+    static var unwrappedLatexCache = Map<String, String>()
+
+    /// A defined variable written as its value, in parentheses unless it is a lone factor that needs none.
+    static unwrappedLatex (_ name: String, _ definition: Expression, wrapped: Bool) -> String {
+        let mut text = ''
+        if let known = Variable.unwrappedLatexCache.get(name) { text = known } else {
+            text = definition.latex
+            Variable.unwrappedLatexCache.set(name, text)
+        }
+
+        let single = definition.terms.length == 1 && definition.terms[0].coefficient == Rational(1) && definition.terms[0].factors.length == 1
+        let bare = single && (!wrapped || definition.terms[0].factors[0].exponent == Rational(1) && definition.terms[0].factors[0].isVariable)
+
+        return bare ? text : "\\left(${text}\\right)"
+    }
+
+    /// A variable standing for an expression ($k1, $k2, …): the CAS works with the short name instead of expanding
+    /// the expression, which keeps big results small (solve names its coefficients this way). numericValue, compiled
+    /// and inlined use the value; the same expression always gets the same variable.
+    /// display gives the name its own writing, LaTeX and text, instead of k1: the dot product of two vectors is (a•b).
+    static defining (_ value: Expression, display: VariableDisplay? = null) -> Expression {
+        if let known = Variable.definedKeys.get(value.key) { return Expression.variable(known) }
+
+        Variable.definitionCount += 1
+        let variable = Variable.new("k${Variable.definitionCount}")
+
+        Variable.definitions.set(variable.name, value)
+        Variable.definedKeys.set(value.key, variable.name)
+
+        if let shown = display { Variable.displays.set(variable.name, shown) }
+
+        return variable.expression
+    }
+
+    init (_ name: String, fresh: Bool = false, positive: Bool = false) {
+        this.name = !fresh && name.startsWith('$') ? "\$$name" : name
+
+        if positive { Variable.positiveNames.add(this.name) }
+    }
+
+    expression: Expression { Expression.variable(name) }
+
+    description: String { displayName(name) }
+
+    /// Same name, same variable: Variable('x') == Variable('x'), Variable.new('a') != Variable.new('a').
+    operator == (lhs: Variable, rhs: Variable) -> Bool { lhs.name == rhs.name }
+
+    /// The debug name only changes how it prints: Variable.new('a') != Variable.new('a'), both print as $a.
+    static new (_ debugName: String = "") -> Variable {
+        let id = freshVariableCount
+        freshVariableCount += 1
+
+        return Variable(debugName == "" ? "\$$id" : "\$$id:$debugName", fresh: true)
+    }
+
+    cast -> Expression { expression }
+}
+
+// Numbers mix with expressions on either side: 3 * x, x - 67.
+extension Double {
+    cast -> Expression { Expression.constant(this) }
+}
+
+extension Int {
+    cast -> Expression { Expression.constant(Rational(this)) }
+}
+
+extension Rational {
+    cast -> Expression { Expression.constant(this) }
+}
+
+/// Builds the closures behind Expression.compiled(for:). A node reads the variable values and the slots, where each
+/// compound base is stored once computed: (values, slots) -> Double.
+struct NumericCompiler {
+    let indices: Map<String, Int>
+    /// The compound bases by key, in the order they are computed (inner ones first); slot i holds the i-th one's value.
+    var steps: Map<String, (&Double[], &Double[]) -> Double>
+    /// For each step, the indices of the variables it depends on, the ones of the steps it reads included.
+    var stepInputs: Map<String, Int[]>
+
+    init (_ variables: Variable[]) {
+        this.indices = Map<String, Int>()
+        this.steps = Map<String, (&Double[], &Double[]) -> Double>()
+        this.stepInputs = Map<String, Int[]>()
+
+        for (variable, i) in variables.enumerated { indices.set(variable.name, i) }
+    }
+
+    mut sum (_ expression: Expression) throws -> (&Double[], &Double[]) -> Double { try nested(expression.terms) }
+
+    /// The sum of the terms in nested (Horner) form: the factor most terms share comes out, x a + x b + c = x (a + b) + c,
+    /// again inside, so that each multiplication is done once.
+    mut nested (_ terms: Term[]) throws -> (&Double[], &Double[]) -> Double {
+        // a number common to the terms comes out when it turns more coefficients into 1 (fewer products): 2a + 4b is 2 (a + 2b)
+        if terms.length > 1, let scale = NumericCompiler.scaling(terms) {
+            let inner = try nested(terms.map { term in Term(coefficient: term.coefficient / scale, factors: term.factors) })
+            let c = scale.value
+
+            return { v, s in c * inner(&v, &s) }
+        }
+
+        if terms.length > 2, let key = NumericCompiler.mostShared(terms) { return try factored(terms, by: key) }
+
+        let nodes = try terms.map { term in try this.term(term) }
+
+        if nodes.length == 0 { return { _, _ in 0.0 } }
+        if nodes.length == 1 { return nodes[0] }
+
+        let (a, b) = (nodes[0], nodes[1])
+
+        if nodes.length == 2 { return { v, s in a(&v, &s) + b(&v, &s) } }
+
+        return { v, s in
+            let mut total = 0.0
+
+            for node in nodes { total += node(&v, &s) }
+
+            return total
+        }
+    }
+
+    /// base · (the terms that have it, divided by it) + (the others).
+    mut factored (_ terms: Term[], by key: String) throws -> (&Double[], &Double[]) -> Double {
+        let mut inner: Term[] = []
+        let mut rest: Term[] = []
+        let mut shared: Factor<Expression>? = null
+
+        for term in terms {
+            if let division = NumericCompiler.dividing(term, by: key) {
+                inner.push(division.0)
+                shared = division.1
+            } else {
+                rest.push(term)
+            }
+        }
+
+        let b = try base(shared!)
+        let g = try nested(inner)
+
+        if rest.length == 0 { return { v, s in b(&v, &s) * g(&v, &s) } }
+
+        let h = try nested(rest)
+
+        return { v, s in b(&v, &s) * g(&v, &s) + h(&v, &s) }
+    }
+
+    /// The number to take out of a sum (the gcd of the numerators over the lcm of the denominators), nil when that does not
+    /// turn more of the coefficients into plus or minus 1.
+    static scaling (_ terms: Term[]) -> Rational? {
+        let mut top = 0
+        let mut bottom = 1
+
+        for term in terms {
+            top = integerGcd(top, term.coefficient.num)
+            bottom = bottom / integerGcd(bottom, term.coefficient.den) * term.coefficient.den
+        }
+
+        let scale = Rational(top, bottom)
+        let before = terms.filter { term in term.coefficient.magnitude == Rational(1) }.length
+        let after = terms.filter { term in (term.coefficient / scale).magnitude == Rational(1) }.length
+
+        return after > before ? scale : null
+    }
+
+    /// The key of the base most terms have to a positive integer power, nil when no two terms share one.
+    static mostShared (_ terms: Term[]) -> String? {
+        var counts = Map<String, Int>()
+
+        for term in terms {
+            for factor in term.factors {
+                if factor.exponent.isInteger && factor.exponent.num > 0 { counts.set(factor.key, (counts.get(factor.key) ?? 0) + 1) }
+            }
+        }
+
+        let mut best: String? = null
+        let mut most = 1
+
+        for (key, count) in counts {
+            if count > most {
+                best = key
+                most = count
+            }
+        }
+
+        return best
+    }
+
+    /// The term divided by the base once, with the factor it took that from; nil when the term lacks it.
+    static dividing (_ term: Term, by key: String) -> (Term, Factor<Expression>)? {
+        let mut found: Factor<Expression>? = null
+        let mut factors: Factor<Expression>[] = []
+
+        for factor in term.factors {
+            if found == null && factor.key == key && factor.exponent.isInteger && factor.exponent.num > 0 {
+                found = factor
+
+                if factor.exponent.num > 1 { factors.push(Factor(base: factor.base, exponent: factor.exponent - Rational(1))) }
+            } else {
+                factors.push(factor)
+            }
+        }
+
+        guard let factor = found else { return null }
+
+        return (Term(coefficient: term.coefficient, factors: factors), factor)
+    }
+
+    mut term (_ term: Term) throws -> (&Double[], &Double[]) -> Double {
+        let c = term.coefficient.value
+        let factors = try term.factors.map { factor in try this.factor(factor) }
+
+        if factors.length == 0 { return { _, _ in c } }
+
+        let mut product = factors[0]
+
+        for next in factors.dropFirst() {
+            let left = product
+            product = { v, s in left(&v, &s) * next(&v, &s) }
+        }
+
+        let p = product
+
+        if c == 1.0 { return p }
+        if c == -1.0 { return { v, s in -p(&v, &s) } }
+
+        return { v, s in c * p(&v, &s) }
+    }
+
+    mut factor (_ factor: Factor<Expression>) throws -> (&Double[], &Double[]) -> Double {
+        NumericCompiler.power(try base(factor), factor.exponent)
+    }
+
+    mut base (_ factor: Factor<Expression>) throws -> (&Double[], &Double[]) -> Double {
+        switch factor.base {
+            case .variable(let name) {
+                if let definition = Variable.definitions.get(name), !indices.has(name) { return try slot(name, depending: definition.variables) { try this.sum(definition) } }
+
+                guard let i = indices.get(name) else { throw Error("No value for variable ${displayName(name)}") }
+
+                return { v, _ in v[i] }
+            }
+            case .compound(let expression) { return try slot(factor.key, depending: expression.variables) { try this.sum(expression) } }
+            case .maximum(let operands) {
+                let nodes = try operands.map { operand in try this.sum(operand) }
+
+                return slot(factor.key, depending: operands.flatMap { operand in operand.variables }) {
+                    { v, s in
+                        let mut largest = nodes[0](&v, &s)
+
+                        // NaN operands (complex roots) are skipped, as in Term.baseValue
+                        for node in nodes {
+                            let value = node(&v, &s)
+
+                            if value > largest || largest != largest { largest = value }
+                        }
+
+                        return largest
+                    }
+                }
+            }
+            case .call(let functionName, let argument) {
+                let apply = try numericFunction(functionName)
+                let node = try this.sum(argument)
+
+                return slot(factor.key, depending: argument.variables) { { v, s in apply(node(&v, &s)) } }
+            }
+        }
+    }
+
+    /// The indices of the steps to compute when the variables in pattern changed: the ones reading one of them, all of
+    /// them for the last pattern (every variable changed, which the first call is).
+    static plan (_ inputs: Int[][], _ pattern: Int, _ weights: Int[]) -> Int[] {
+        let all = pattern == integerPower(2, weights.length) - 1
+        let mut chosen: Int[] = []
+
+        for (reads, i) in inputs.enumerated {
+            if all || !reads.every({ input in input >= weights.length || Math.floor(Double(pattern) / Double(weights[input])) % 2 == 0 }) { chosen.push(i) }
+        }
+
+        return chosen
+    }
+
+    /// The node reading the slot of key, computing it (once) first when it is new. names are the variables the value uses.
+    mut slot (_ key: String, depending names: String[], _ build: () throws -> (&Double[], &Double[]) -> Double) throws -> (&Double[], &Double[]) -> Double {
+        if !steps.has(key) {
+            let node = try build()
+
+            steps.set(key, node)
+            stepInputs.set(key, names.compactMap { name in indices.get(name) })
+        }
+
+        let mut i = 0
+
+        for k in steps.keys {
+            if k == key { break }
+            i += 1
+        }
+
+        return { _, s in s[i] }
+    }
+
+    /// base^exponent with the common exponents as plain arithmetic; the rest as realPower (odd roots of negatives are real).
+    static power (_ b: (&Double[], &Double[]) -> Double, _ exponent: Rational) -> (&Double[], &Double[]) -> Double {
+        if exponent == Rational(1) { return b }
+        if exponent == Rational(2) { return { v, s in let x = b(&v, &s); return x * x } }
+        if exponent == Rational(3) { return { v, s in let x = b(&v, &s); return x * x * x } }
+        if exponent == Rational(-1) { return { v, s in 1 / b(&v, &s) } }
+        if exponent == Rational(-2) { return { v, s in let x = b(&v, &s); return 1 / (x * x) } }
+        if exponent == Rational(1, 2) { return { v, s in Math.sqrt(b(&v, &s)) } }
+        if exponent == Rational(-1, 2) { return { v, s in 1 / Math.sqrt(b(&v, &s)) } }
+        if exponent == Rational(3, 2) { return { v, s in let x = b(&v, &s); return x * Math.sqrt(x) } }
+        if exponent == Rational(1, 3) { return { v, s in Math.cbrt(b(&v, &s)) } }
+
+        let e = exponent.value
+
+        if exponent.isInteger || !exponent.hasOddDenominator { return { v, s in Math.pow(b(&v, &s), e) } }
+
+        let sign = Math.abs(exponent.num) % 2 == 1 ? -1.0 : 1.0
+
+        return { v, s in
+            let x = b(&v, &s)
+
+            return x >= 0 ? Math.pow(x, e) : sign * Math.pow(-x, e)
+        }
+    }
+}
+
+if #main {
+    let x = Variable('x')
+
+    let a = Variable('a')
+    let b = Variable('b')
+    let p = Variable('p')
+    let q = Variable('q')
+    let r = Variable('r')
+
+    let poly = a * x**4 + b*x**3 + p*x**2 + q*x + r
+    print('Roots of $poly:')
+
+    let roots = (try poly.solve(for: x)).array
+
+    for line in max(roots).namedLatexLines { print("LATEX: $line") }
+}
