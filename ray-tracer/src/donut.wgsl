@@ -1,17 +1,19 @@
-// Port of Swift-Donut/main.swift. Every pixel runs `fs` in parallel on the GPU:
-// it casts one ray, intersects the donut and the cube, and shades the hit.
-//
-// WGSL has no methods, overloads or optionals, so:
-//   ray.at(t:)            -> rayAt(ray, t)
-//   Optional<T>           -> a struct with a `hit` / `count` field
-//   v.norm / .squaredNorm / .normalized -> length(v) / dot(v, v) / normalize(v)
+// One ray per pixel, from the eye through the screen, against a torus.
+// The hit is a root of a quartic in the distance t along the ray.
 
 struct Uniforms {
     resolution: vec2f, // canvas size in pixels
-    time: f32,         // seconds since start (the Swift `i`)
+    ring: f32,         // R
+    tube: f32,         // r
+    axis: vec3f,       // unit axis of the torus
+    eye: f32,          // D, the eye sits at (0, 0, -D)
+    light: vec3f,      // unit vector towards the light
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
+
+// Half the height (or width, if smaller) of the view at the donut's center
+const VIEW = 1.15;
 
 // ---------- full-screen triangle ----------
 
@@ -22,46 +24,18 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
     return vec4f(pos[i], 0.0, 1.0);
 }
 
-// ---------- quaternions (simd_quaternion / simd_act) ----------
-
-// simd_quaternion(angle, axis): xyz = imaginary part, w = real part
-fn quat(angle: f32, axis: vec3f) -> vec4f {
-    return vec4f(axis * sin(angle * 0.5), cos(angle * 0.5));
+struct Ray {
+    origin: vec3f,
+    direction: vec3f,
 }
 
-// q1 * q2
-fn qmul(a: vec4f, b: vec4f) -> vec4f {
-    return vec4f(
-        a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz),
-        a.w * b.w - dot(a.xyz, b.xyz),
-    );
-}
-
-// simd_act(q, v) = q * v * q⁻¹, in its cheap expanded form
-fn act(q: vec4f, v: vec3f) -> vec3f {
-    let t = 2.0 * cross(q.xyz, v);
-    return v + q.w * t + cross(q.xyz, t);
-}
-
-// ---------- Vec extension ----------
-
-// Vec.rotated(pitch:yaw:roll:) — roll first, then pitch, then yaw
-fn rotated(v: vec3f, pitch: f32, yaw: f32, roll: f32) -> vec3f {
-    let qPitch = quat(pitch, vec3f(1, 0, 0));
-    let qYaw   = quat(yaw,   vec3f(0, 1, 0));
-    let qRoll  = quat(roll,  vec3f(0, 0, 1));
-
-    return act(qmul(qmul(qYaw, qPitch), qRoll), v);
-}
-
-// Vec.rotated(around:by:)
-fn rotatedAround(v: vec3f, axis: vec3f, angle: f32) -> vec3f {
-    return act(quat(angle, normalize(axis)), v);
+fn rayAt(ray: Ray, t: f32) -> vec3f {
+    return ray.origin + t * ray.direction;
 }
 
 // ---------- solveQuadratic ----------
 
-// Swift's [Double] becomes a fixed pair plus how many entries are valid.
+// A fixed pair plus how many entries are valid.
 struct Roots {
     count: u32,
     values: vec2f,
@@ -79,42 +53,6 @@ fn solveQuadratic(a: f32, b: f32, c: f32) -> Roots {
     let right = sqrt(delta) * denom;
 
     return Roots(2u, vec2f(left + right, left - right));
-}
-
-// ---------- Circle, Plane ----------
-
-struct Circle {
-    center: vec3f,
-    radius: f32,
-}
-
-struct Plane {
-    center: vec3f,
-    normal: vec3f,
-}
-
-// ---------- Ray ----------
-
-struct Ray {
-    origin: vec3f,
-    direction: vec3f,
-}
-
-// Ray.at(t:)
-fn rayAt(ray: Ray, t: f32) -> vec3f {
-    return ray.origin + t * ray.direction;
-}
-
-// Ray.proj(to point:)
-fn rayProjPoint(ray: Ray, point: vec3f) -> vec3f {
-    let t = dot(ray.direction, point - ray.origin) / dot(ray.direction, ray.direction);
-    return rayAt(ray, t);
-}
-
-// Ray.proj(to plane:) — like the Swift version, assumes the plane goes through the origin
-fn rayProjPlane(ray: Ray, plane: Plane) -> vec3f {
-    let t = -dot(plane.normal, ray.origin) / dot(plane.normal, ray.direction);
-    return rayAt(ray, t);
 }
 
 fn norm2 (v: vec3f) -> f32 {
@@ -217,183 +155,60 @@ fn getCoefficients (A: vec3f, B: vec3f, R: vec2f) -> Sorted {
     return find_quartic_roots(alpha, beta, u, v, w, R.x + R.y);
 }
 
-// Ray.projWithT(to plane:)
-struct ProjWithT {
-    point: vec3f,
-    t: f32,
-}
+// ---------- Donut ----------
 
-fn rayProjWithT(ray: Ray, plane: Plane) -> ProjWithT {
-    let t = dot(plane.normal, plane.center - ray.origin) / dot(plane.normal, ray.direction);
-    return ProjWithT(rayAt(ray, t), t);
-}
-
-// Ray.intersects(with circle:) — points sorted by t, nearest first
-struct Intersections {
-    count: u32,
-    first: vec3f,
-    last: vec3f,
-}
-
-fn rayIntersectsCircle(ray: Ray, circle: Circle) -> Intersections {
-    let oc = ray.origin - circle.center;
-    let ts = solveQuadratic(
-        dot(ray.direction, ray.direction),
-        2.0 * dot(ray.direction, oc),
-        dot(oc, oc) - circle.radius * circle.radius,
-    );
-
-    let tMin = min(ts.values.x, ts.values.y);
-    let tMax = max(ts.values.x, ts.values.y);
-
-    return Intersections(ts.count, rayAt(ray, tMin), rayAt(ray, tMax));
-}
-
-// ---------- Renderable ----------
-
-// (point: Vec, normal: Vec)?
 struct Contact {
     hit: bool,
-    point: vec3f,
     normal: vec3f,
 }
 
-const NO_CONTACT = Contact(false, vec3f(0.0), vec3f(0.0));
+const NO_CONTACT = Contact(false, vec3f(0.0));
 
-// ---------- Donut ----------
-
-struct Donut {
-    plane: Plane,
-    innerRadius: f32,
-    outerRadius: f32,
-}
-
-// Donut.getContact: write the ray in the donut's own frame (z = its axis), solve
-// the quartic, keep the nearest root.
-fn donutGetContact(donut: Donut, ray: Ray) -> Contact {
-    let n = normalize(donut.plane.normal);
+// Write the ray in the donut's own frame (z = its axis), solve the quartic,
+// keep the nearest root.
+fn donutGetContact(ray: Ray) -> Contact {
+    let n = u.axis;
     let helper = select(vec3f(1, 0, 0), vec3f(0, 1, 0), abs(n.x) > 0.9);
     let e1 = normalize(cross(helper, n));
     let e2 = cross(n, e1);
 
-    // Move the origin to the point of the ray closest to the donut's centre. From
-    // the camera (10 units away) the coefficients are too large for f32.
-    let B = normalize(ray.direction);
-    let shift = dot(donut.plane.center - ray.origin, B);
-    let oc = rayAt(Ray(ray.origin, B), shift) - donut.plane.center;
+    // Move the origin to the point of the ray closest to the donut's center.
+    // From the eye the coefficients would be too large for f32.
+    let B = ray.direction;
+    let oc = rayAt(ray, -dot(ray.origin, B));
 
-    let reach = donut.outerRadius + donut.innerRadius;
+    let reach = u.ring + u.tube;
     if (dot(oc, oc) > reach * reach) { return NO_CONTACT; }
 
     let A = vec3f(dot(oc, e1), dot(oc, e2), dot(oc, n));
     let Bl = vec3f(dot(B, e1), dot(B, e2), dot(B, n));
-    let roots = getCoefficients(A, Bl, vec2f(donut.outerRadius, donut.innerRadius));
+    let roots = getCoefficients(A, Bl, vec2f(u.ring, u.tube));
     if (roots.n == 0u) { return NO_CONTACT; }
 
     // p = hit point in the donut's frame; q = closest point of the ring
     let p = A + roots.x[0] * Bl;
-    let q = vec3f(normalize(p.xy) * donut.outerRadius, 0.0);
+    let q = vec3f(normalize(p.xy) * u.ring, 0.0);
     let m = normalize(p - q);
-    let normal = m.x * e1 + m.y * e2 + m.z * n;
-    let point = donut.plane.center + p.x * e1 + p.y * e2 + p.z * n;
 
-    return Contact(true, point, normal);
+    return Contact(true, m.x * e1 + m.y * e2 + m.z * n);
 }
 
-// ---------- Cube ----------
-
-struct Cube {
-    center: vec3f,
-    orientation: vec4f, // simd_quatd
-    side: f32,
-}
-
-// Cube.getContact: test all 6 face planes, keep the nearest hit that lands
-// inside its square face.
-fn cubeGetContact(cube: Cube, ray: Ray) -> Contact {
-    var normals = array<vec3f, 3>(
-        act(cube.orientation, vec3f(1, 0, 0)),
-        act(cube.orientation, vec3f(0, 1, 0)),
-        act(cube.orientation, vec3f(0, 0, 1)),
-    );
-
-    // planesWithNormals: (Plane, index of its normal)
-    var planes: array<Plane, 6>;
-    var indices: array<i32, 6>;
-    for (var i = 0; i < 3; i++) {
-        planes[i * 2]     = Plane(cube.center + normals[i] * cube.side / 2.0,  normals[i]);
-        planes[i * 2 + 1] = Plane(cube.center - normals[i] * cube.side / 2.0, -normals[i]);
-        indices[i * 2]     = i;
-        indices[i * 2 + 1] = i;
-    }
-
-    // tiny slack so f32 rounding doesn't open cracks along edges
-    let halfSide = cube.side / 2.0 + 1e-4;
-    var retT = 1e30; // .infinity
-    var ret = NO_CONTACT;
-
-    for (var k = 0; k < 6; k++) {
-        let plane = planes[k];
-        let i = indices[k];
-
-        let pt = rayProjWithT(ray, plane);
-        let vec = pt.point - plane.center;
-
-        // tangentials = the two normals whose index isn't i, in order
-        let ux = normals[select(0, 1, i == 0)];
-        let uy = normals[select(2, 1, i == 2)];
-
-        let x = dot(vec, ux);
-        let y = dot(vec, uy);
-
-        if (!(abs(x) <= halfSide && abs(y) <= halfSide)) { continue; }
-
-        if (pt.t < retT) {
-            retT = pt.t;
-            ret = Contact(true, pt.point, plane.normal);
-        }
-    }
-
-    return ret;
-}
-
-// ---------- per-pixel (the body of the Swift `for y { for x { ... } }`) ----------
+// ---------- per pixel ----------
 
 @fragment
 fn fs(@builtin(position) frag: vec4f) -> @location(0) vec4f {
-    let i = u.time;
-    // The shorter screen side spans [-1, 1] — what the Swift version got from
-    // `/ size * 2` on rows, since terminal cells are twice as tall as wide.
-    let size = min(u.resolution.x, u.resolution.y) * 0.5;
+    // The shorter side of the canvas spans [-VIEW, VIEW] at the donut's center
+    let half = min(u.resolution.x, u.resolution.y) * 0.5;
+    let pixel = (frag.xy - u.resolution * 0.5) / half * VIEW;
 
-    // Orthographic camera: parallel rays from z = -10 looking down +z
-    let ray = Ray(
-        vec3f((frag.xy - u.resolution * 0.5) / size, -10.0),
-        vec3f(0.0, 0.0, 1.0),
-    );
+    let ray = Ray(vec3f(0.0, 0.0, -u.eye), normalize(vec3f(pixel, u.eye)));
 
-    // The animation (the bottom of the Swift while-loop)
-    let donut = Donut(
-        Plane(vec3f(0.0), rotated(vec3f(0, 0, 1), i * 0.3, i * 0.6, i * 3.0)),
-        0.2,
-        0.6,
-    );
-    let cube = Cube(
-        vec3f(0.0),
-        qmul(quat(0.0, vec3f(1, 0, 0)), quat(i * 10.0, normalize(vec3f(1, 1, 0)))),
-        0.8,
-    );
-
-    // `donut.getContact(...) ?? cube.getContact(...)`: donut always wins
-    var contact = donutGetContact(donut, ray);
-    if (!contact.hit) {
-        // contact = cubeGetContact(cube, ray);
-    }
+    let contact = donutGetContact(ray);
     if (!contact.hit) {
         return vec4f(0.0, 0.0, 0.0, 1.0);
     }
 
-    let light = normalize(vec3f(0, 0, 3));
-    let brightness = -dot(light, contact.normal) * -dot(contact.normal, ray.direction);
-    return vec4f(vec3f(clamp(brightness * 1.1, 0.0, 1.0)), 1.0);
+    let facingLight = max(dot(contact.normal, u.light), 0.0);
+    let facingEye = max(dot(contact.normal, -ray.direction), 0.0);
+    return vec4f(vec3f(clamp(1.1 * facingLight * facingEye, 0.0, 1.0)), 1.0);
 }

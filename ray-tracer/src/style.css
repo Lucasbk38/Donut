@@ -1,34 +1,192 @@
-html, body {
+@font-face {
+  font-family: 'STIX Two Text';
+  font-style: normal;
+  font-display: swap;
+  src: url(./fonts/stix-two-text-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+2000-206F, U+2212;
+}
+@font-face {
+  font-family: 'STIX Two Text';
+  font-style: normal;
+  font-display: swap;
+  src: url(./fonts/stix-two-text-greek.woff2) format('woff2');
+  unicode-range: U+0370-03FF;
+}
+@font-face {
+  font-family: 'STIX Two Text';
+  font-style: italic;
+  font-display: swap;
+  src: url(./fonts/stix-two-text-italic-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+2000-206F, U+2212;
+}
+@font-face {
+  font-family: 'STIX Two Text';
+  font-style: italic;
+  font-display: swap;
+  src: url(./fonts/stix-two-text-italic-greek.woff2) format('woff2');
+  unicode-range: U+0370-03FF;
+}
+
+:root {
+  --bg: #000;
+  --ink: #e9e7e2;
+  --dim: #98958e;
+  --rule: #2a2927;
+  --R: #ffb454;
+  --r: #5fd4e0;
+}
+
+* { box-sizing: border-box; }
+
+body {
   margin: 0;
-  height: 100%;
-  background: #000;
-  overflow: hidden;
+  padding: 0 clamp(16px, 4vw, 56px);
+  background: var(--bg);
+  color: var(--ink);
+  font: 18px/1.55 'STIX Two Text', 'Times New Roman', serif;
 }
 
-canvas {
-  display: block;
-  width: 100vw;
-  height: 100vh;
+[hidden] { display: none !important; }
+
+header, main, footer { max-width: 1280px; margin: 0 auto; }
+
+header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 28px;
+  padding: 24px 0 16px;
 }
 
-#code {
-  position: fixed;
-  right: 20px;
-  bottom: 16px;
-  color: #999;
-  font: 14px system-ui, sans-serif;
-}
+h1 { margin: 0; font-size: 52px; line-height: 1; font-weight: 400; font-style: italic; }
+header p { margin: 0; flex: 1 1 22ch; }
+nav, footer { display: flex; flex-wrap: wrap; gap: 4px 20px; font-size: 16px; }
 
-#code:hover, #code:focus-visible {
-  color: #fff;
-}
+a { color: var(--ink); text-decoration-color: var(--dim); text-underline-offset: 3px; }
+a:hover { text-decoration-color: currentColor; }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
 
-#error {
-  position: fixed;
-  inset: 0;
+figure { margin: 0; }
+figcaption, #why { color: var(--dim); font-size: 15px; }
+
+.stage {
   display: grid;
-  place-items: center;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  grid-template-areas: 'view controls' 'side controls';
+  gap: 24px 40px;
+  align-items: start;
+}
+
+.view { grid-area: view; text-align: center; }
+.view canvas {
+  display: block;
+  width: 100%;
+  height: clamp(320px, 74vh, 760px);
+  cursor: grab;
+  touch-action: pan-y;
+}
+.view canvas:active { cursor: grabbing; }
+.view img { display: block; width: 100%; height: auto; }
+
+.controls {
+  grid-area: controls;
+  position: sticky;
+  top: 16px;
+  display: grid;
+  gap: 14px;
+}
+
+.knob {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: baseline;
+  gap: 2px 12px;
+}
+.knob output { font-variant-numeric: tabular-nums; }
+.knob input {
+  grid-column: 1 / -1;
+  width: 100%;
+  height: 28px;
   margin: 0;
-  color: #eee;
-  font: 16px system-ui, sans-serif;
+  accent-color: var(--ink);
+}
+#knob-R { accent-color: var(--R); }
+#knob-r { accent-color: var(--r); }
+.knob math { font-size: 1.15em; margin-right: 6px; }
+
+math { font-family: 'STIX Two Math', 'Cambria Math', math; }
+.R, .R + output, label[for='knob-R'] + output { color: var(--R); }
+.r, label[for='knob-r'] + output { color: var(--r); }
+
+.buttons { display: flex; gap: 10px; }
+button {
+  min-width: 96px;
+  padding: 8px 18px;
+  border: 1px solid var(--dim);
+  border-radius: 999px;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+}
+button:hover { border-color: var(--ink); }
+
+.side { grid-area: side; border-top: 1px solid var(--rule); padding-top: 16px; }
+.side svg { display: block; width: 100%; overflow: visible; font-size: 16px; }
+.side .wide { grid-template-columns: 1fr; margin: 8px 0; max-width: 420px; }
+
+svg path { fill: none; stroke: var(--ink); stroke-width: 1.5; }
+svg .screen { stroke: var(--dim); stroke-width: 3; }
+svg .axis, svg .measure { stroke: var(--dim); stroke-width: 1; stroke-dasharray: 4 5; }
+svg .tube { fill: #5fd4e01f; stroke: var(--r); stroke-width: 1.5; }
+svg .ring { stroke: var(--R); stroke-width: 2.5; }
+svg .radius { stroke: var(--r); stroke-width: 2.5; }
+svg .beyond { opacity: 0.35; }
+svg .light { stroke-dasharray: 2 3; }
+svg .head { fill: var(--ink); stroke: none; }
+svg circle.ink, svg .hit { fill: var(--ink); }
+svg .other { fill: var(--bg); stroke: var(--ink); }
+svg text { fill: var(--ink); }
+svg .label { fill: var(--dim); }
+svg .letter { font-style: italic; font-size: 19px; }
+svg text.R { fill: var(--R); }
+svg text.r { fill: var(--r); }
+svg .mid { text-anchor: middle; }
+.swatch { display: inline-block; width: 0.8em; height: 0.8em; border: 1px solid var(--dim); border-radius: 50%; }
+
+article { max-width: 68ch; margin: 72px auto 0; }
+section { margin-bottom: 56px; }
+h2 { margin: 0 0 12px; font-size: 30px; font-weight: 400; font-style: italic; }
+p, ol { margin: 0 0 14px; }
+li { margin-bottom: 8px; }
+ol { padding-left: 1.3em; }
+math[display='block'] { margin: 22px 0; font-size: 1.2em; }
+.lines mtd { padding: 4px 3px; text-align: left; }
+
+pre {
+  margin: 20px 0;
+  overflow: hidden;
+  width: fit-content;
+  max-width: 100%;
+  margin-inline: auto;
+  font: min(13px, 2.05vw) / 1.15 ui-monospace, Menlo, Consolas, monospace;
+}
+footer { padding: 24px 0 40px; border-top: 1px solid var(--rule); }
+
+@media (max-width: 860px) {
+  .stage {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: 'view' 'controls' 'side';
+  }
+  .view canvas { height: min(92vw, 60vh); }
+  .controls { position: static; grid-template-columns: 1fr 1fr; gap: 10px 20px; }
+  .buttons { grid-column: 1 / -1; }
+  .knob label { font-size: 16px; }
+  h1 { font-size: 42px; }
+}
+
+@media (max-width: 480px) {
+  body { font-size: 17px; }
+  header p { flex-basis: 100%; }
+  math[display='block'] { font-size: 1.02em; }
 }

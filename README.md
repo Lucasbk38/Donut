@@ -80,7 +80,7 @@ $$\left(x^2+y^2+z^2+R^2-r^2\right)^2 = 4R^2\,(x^2+y^2)$$
 
 **Rotation.** The donut turns, its equation does not. A unit quaternion q rotates the torus axis, $n = q\,(0,0,1)\,q^{-1}$, and the ray is rewritten in a frame whose z axis is n. In that frame the equation above still holds.
 
-**The ray.** Each character or pixel sends a ray $p(t) = o + t\,d$ with $|d| = 1$. Rays are parallel (orthographic camera). Put p(t) in the equation and you get a polynomial of degree 4 in t. With $b = o \cdot d$, $c = |o|^2$ and $K = c - R^2 - r^2$:
+**The ray.** Each character or pixel sends a ray $p(t) = o + t\,d$ with $|d| = 1$. In the terminal the rays are parallel; in the browser they all leave the eye. Put p(t) in the equation and you get a polynomial of degree 4 in t. With $b = o \cdot d$, $c = |o|^2$ and $K = c - R^2 - r^2$:
 
 $$t^4 + 4b\,t^3 + \left(4b^2 + 2K + 4R^2 d_z^2\right)t^2 + \left(4bK + 8R^2 o_z d_z\right)t + K^2 + 4R^2\left(o_z^2 - r^2\right) = 0$$
 

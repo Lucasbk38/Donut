@@ -36,7 +36,7 @@ function rootsBetween(k0: number, c: number[], cuts: number[]) {
   return found
 }
 const withEnds = (inner: number[], l: number) => [-l, ...inner.map(x => Math.min(Math.max(x, -l), l)), l]
-function getCoefficients(A: V, B: V, Rx: number, Ry: number) {
+function coefficients(A: V, B: V, Rx: number, Ry: number) {
   const R2 = f(f(Rx * Rx) + f(Ry * Ry))
   const sq = (x: number) => f(x * x)
   const b = f(2 * dot(A, B)), c = dot(A, A)
@@ -44,6 +44,10 @@ function getCoefficients(A: V, B: V, Rx: number, Ry: number) {
   const u = f(f(gamma + f(4 * sq(f(Rx * B[2])))) - f(2 * R2))
   const v = f(f(delta + f(f(f(8 * sq(Rx)) * A[2]) * B[2])) - f(f(2 * R2) * b))
   const w = f(f(f(f(eps + f(4 * sq(f(Rx * A[2])))) - f(f(2 * R2) * c)) - f(4 * sq(f(Rx * Ry)))) + sq(R2))
+  return [beta, u, v, w]
+}
+function getCoefficients(A: V, B: V, Rx: number, Ry: number) {
+  const [beta, u, v, w] = coefficients(A, B, Rx, Ry)
   const limit = f(Rx + Ry)
   const second = solveQuadratic(12, f(6 * beta), f(2 * u)).sort((p, q) => p - q)
   const turns = rootsBetween(0, [4, f(3 * beta), f(2 * u), v], withEnds(second, limit))
@@ -112,6 +116,26 @@ const off = (p: number[], n: number[], R: number, r: number) => {
 let seed = 1
 const rnd = () => ((seed = (seed * 48271) % 2147483647) / 2147483647) * 2 - 1
 const unit = (): V => { for (;;) { const v: V = [rnd(), rnd(), rnd()]; const l = Math.hypot(...v); if (l > 0.1 && l < 1) return v.map(x => f(x / l)) as V } }
+
+// The page's formulas for c3..c0, against the shader's coefficients, for any origin (b not zero)
+function pageFormulas() {
+  let worst = 0
+  for (let i = 0; i < 100000; i++) {
+    const o: V = [f(rnd() * 2), f(rnd() * 2), f(rnd() * 2)], d = unit()
+    const R = f(0.6), r = f(0.2)
+    const b = o[0] * d[0] + o[1] * d[1] + o[2] * d[2]
+    const K = o[0] ** 2 + o[1] ** 2 + o[2] ** 2 - R * R - r * r
+    const page = [
+      4 * b,
+      4 * b * b + 2 * K + 4 * R * R * d[2] ** 2,
+      4 * b * K + 8 * R * R * o[2] * d[2],
+      K * K + 4 * R * R * (o[2] ** 2 - r * r),
+    ]
+    coefficients(o, d, R, r).forEach((got, j) => (worst = Math.max(worst, Math.abs(got - page[j]) / Math.max(1, Math.abs(page[j])))))
+  }
+  console.log('quartic coefficients, page formulas against the shader, largest relative difference:', worst.toExponential(1))
+}
+pageFormulas()
 
 function random(label: string, R: number, r: number, count: number) {
   let hits = 0, same = 0, differ = 0, graze = 0, maxErr = 0, maxOff = 0, oldBad = 0
