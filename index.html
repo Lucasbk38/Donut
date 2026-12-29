@@ -1,15 +1,182 @@
 <!doctype html>
 <html lang="en">
   <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>WebGPU Donut</title>
-    <script type="module" crossorigin src="./assets/index-Cd5H5QkN.js"></script>
-    <link rel="stylesheet" crossorigin href="./assets/index-Bna08PnE.css">
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="A spinning donut computed from the exact equation of a torus, one ray for each pixel.">
+    <meta name="color-scheme" content="dark">
+    <title>Donut: a torus, one ray per pixel</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cellipse cx='16' cy='16' rx='11' ry='9' fill='none' stroke='%23eee' stroke-width='7'/%3E%3C/svg%3E">
+    <script type="module" crossorigin src="./assets/index-rYp8VsHa.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-SBaJEPQm.css">
   </head>
   <body>
-    <canvas id="gpu"></canvas>
-    <p id="error" hidden></p>
-    <a id="code" href="https://github.com/Lucasbk38/Donut">Code</a>
+    <header>
+      <h1>Donut</h1>
+      <p>A spinning donut computed from the exact equation of a torus, one ray for each pixel.</p>
+      <nav aria-label="Code">
+        <a href="https://github.com/Lucasbk38/Donut">Code on GitHub</a>
+        <a href="https://github.com/Lucasbk38/Donut/blob/main/ray-tracer/src/donut.wgsl">The shader</a>
+        <a href="https://github.com/Lucasbk38/Donut/tree/main/donut">The terminal version</a>
+      </nav>
+    </header>
+
+    <main>
+      <div class="stage">
+        <figure class="view">
+          <canvas id="gpu" tabindex="0" role="img" aria-label="A white donut turning on black. Drag it, or use the arrow keys, to turn it."></canvas>
+          <img id="still" alt="A white donut on black, tilted, with the far side of the tube seen through the hole" width="960" height="480" hidden>
+          <figcaption id="drag">Drag the donut, or use the arrow keys.</figcaption>
+          <p id="why" hidden></p>
+        </figure>
+
+        <form class="controls" aria-label="Settings" onsubmit="return false">
+        <div class="knob">
+          <label for="knob-R"><math><mi class="R">R</mi></math> ring radius</label>
+          <output for="knob-R"></output>
+          <input type="range" id="knob-R" data-key="R" min="0.3" max="0.75" step="0.01">
+        </div>
+        <div class="knob">
+          <label for="knob-r"><math><mi class="r">r</mi></math> tube radius</label>
+          <output for="knob-r"></output>
+          <input type="range" id="knob-r" data-key="r" min="0.08" max="0.4" step="0.01">
+        </div>
+        <div class="knob">
+          <label for="knob-D"><math><mi>D</mi></math> eye distance</label>
+          <output for="knob-D"></output>
+          <input type="range" id="knob-D" data-key="D" min="1.8" max="8" step="0.1">
+        </div>
+        <div class="knob">
+          <label for="knob-tilt"><math><mi>θ</mi></math> tilt</label>
+          <output for="knob-tilt"></output>
+          <input type="range" id="knob-tilt" data-key="tilt" min="-1.5708" max="1.5708" step="0.01745">
+        </div>
+        <div class="knob">
+          <label for="knob-speed"><math><mi>ω</mi></math> turning speed</label>
+          <output for="knob-speed"></output>
+          <input type="range" id="knob-speed" data-key="speed" min="0" max="4" step="0.1">
+        </div>
+        <div class="knob">
+          <label for="knob-alpha"><math><mi>α</mi></math> light, left or right</label>
+          <output for="knob-alpha"></output>
+          <input type="range" id="knob-alpha" data-key="alpha" min="-1.5708" max="1.5708" step="0.01745">
+        </div>
+        <div class="knob">
+          <label for="knob-beta"><math><mi>β</mi></math> light, down or up</label>
+          <output for="knob-beta"></output>
+          <input type="range" id="knob-beta" data-key="beta" min="-1.5708" max="1.5708" step="0.01745">
+        </div>
+          <div class="buttons">
+            <span id="playback"><button type="button" id="play">Pause</button></span>
+            <button type="button" id="reset">Reset</button>
+          </div>
+        </form>
+
+        <figure class="side">
+          <svg id="diagram" role="img" aria-label="Side view: a ray goes from the eye through a point of the screen and meets the cross-section of the torus."></svg>
+          <div class="knob wide">
+            <label for="knob-pixel">Move the ray across the screen</label>
+            <input type="range" id="knob-pixel" data-key="pixel" min="-1" max="1" step="0.01">
+          </div>
+          <figcaption><span id="hit" aria-live="polite"></span><br>The same scene from the side, cut through the middle. The donut keeps your tilt but does not spin.</figcaption>
+        </figure>
+      </div>
+
+      <article>
+        <section>
+          <h2>A ray for each pixel</h2>
+          <p>Most spinning donuts throw thousands of points at the screen and keep the nearest. This one asks a question for each pixel: where does my line of sight meet the torus?</p>
+          <p>The eye sits at distance <math><mrow><mi>D</mi></mrow></math> from the center of the donut. A ray leaves it through the pixel. A point on that ray is one number, <math><mrow><mi>t</mi></mrow></math>, the distance traveled from a starting point <math><mrow><mi>o</mi></mrow></math> along the direction <math><mrow><mi>d</mi></mrow></math>.</p>
+          <math display="block"><mrow><mi>p</mi><mrow><mo lspace="0" rspace="0">(</mo><mi>t</mi><mo lspace="0" rspace="0">)</mo></mrow><mo>=</mo><mi>o</mi><mo>+</mo><mi>t</mi><mi>d</mi><mspace width="1.5em"/><mo lspace="0" rspace="0">|</mo><mi>d</mi><mo lspace="0" rspace="0">|</mo><mo>=</mo><mn>1</mn></mrow></math>
+          <p>Move <math><mrow><mi>D</mi></mrow></math> far back and the rays become almost parallel. The terminal version uses parallel rays.</p>
+        </section>
+
+        <section>
+          <h2>The torus</h2>
+          <p>Take a ring of radius <math><mrow><mi class="R">R</mi></mrow></math> and keep every point at distance <math><mrow><mi class="r">r</mi></mrow></math> from it. With the axis of the donut along <math><mrow><mi>z</mi></mrow></math>:</p>
+          <math display="block"><mrow><msup><mrow><mo lspace="0" rspace="0">(</mo><msqrt><mrow><msup><mi>x</mi><mn>2</mn></msup><mo>+</mo><msup><mi>y</mi><mn>2</mn></msup></mrow></msqrt><mo>−</mo><mi class="R">R</mi><mo lspace="0" rspace="0">)</mo></mrow><mn>2</mn></msup><mo>+</mo><msup><mi>z</mi><mn>2</mn></msup><mo>=</mo><msup><mi class="r">r</mi><mn>2</mn></msup></mrow></math>
+          <p>Squaring once more removes the square root, and leaves only powers and sums.</p>
+          <math display="block"><mrow><msup><mrow><mo lspace="0" rspace="0">(</mo><msup><mi>x</mi><mn>2</mn></msup><mo>+</mo><msup><mi>y</mi><mn>2</mn></msup><mo>+</mo><msup><mi>z</mi><mn>2</mn></msup><mo>+</mo><msup><mi class="R">R</mi><mn>2</mn></msup><mo>−</mo><msup><mi class="r">r</mi><mn>2</mn></msup><mo lspace="0" rspace="0">)</mo></mrow><mn>2</mn></msup><mo>=</mo><mn>4</mn><msup><mi class="R">R</mi><mn>2</mn></msup><mrow><mo lspace="0" rspace="0">(</mo><msup><mi>x</mi><mn>2</mn></msup><mo>+</mo><msup><mi>y</mi><mn>2</mn></msup><mo lspace="0" rspace="0">)</mo></mrow></mrow></math>
+          <p>The donut turns, but its equation does not. The shader rewrites the ray in the donut's own frame, where <math><mrow><mi>z</mi></mrow></math> is its axis.</p>
+        </section>
+
+        <section>
+          <h2>Putting the ray in</h2>
+          <p>Replace the point by <math><mrow><mi>o</mi><mo>+</mo><mi>t</mi><mi>d</mi></mrow></math>. Two short names help:</p>
+          <math display="block"><mrow><mi>b</mi><mo>=</mo><mi>o</mi><mo>·</mo><mi>d</mi><mspace width="1.5em"/><mi>K</mi><mo>=</mo><msup><mrow><mo lspace="0" rspace="0">|</mo><mi>o</mi><mo lspace="0" rspace="0">|</mo></mrow><mn>2</mn></msup><mo>−</mo><msup><mi class="R">R</mi><mn>2</mn></msup><mo>−</mo><msup><mi class="r">r</mi><mn>2</mn></msup></mrow></math>
+          <math display="block"><mrow><msup><mrow><mo lspace="0" rspace="0">(</mo><msup><mi>t</mi><mn>2</mn></msup><mo>+</mo><mn>2</mn><mi>b</mi><mi>t</mi><mo>+</mo><mi>K</mi><mo lspace="0" rspace="0">)</mo></mrow><mn>2</mn></msup><mo>=</mo><mn>4</mn><msup><mi class="R">R</mi><mn>2</mn></msup><mrow><mo lspace="0" rspace="0">(</mo><msup><mi class="r">r</mi><mn>2</mn></msup><mo>−</mo><msup><mrow><mo lspace="0" rspace="0">(</mo><msub><mi>o</mi><mi>z</mi></msub><mo>+</mo><mi>t</mi><msub><mi>d</mi><mi>z</mi></msub><mo lspace="0" rspace="0">)</mo></mrow><mn>2</mn></msup><mo lspace="0" rspace="0">)</mo></mrow></mrow></math>
+          <p>Both sides are polynomials in <math><mrow><mi>t</mi></mrow></math>. Expanded, this is an equation of degree four, a quartic.</p>
+          <math display="block"><mrow><msup><mi>t</mi><mn>4</mn></msup><mo>+</mo><msub><mi>c</mi><mn>3</mn></msub><msup><mi>t</mi><mn>3</mn></msup><mo>+</mo><msub><mi>c</mi><mn>2</mn></msub><msup><mi>t</mi><mn>2</mn></msup><mo>+</mo><msub><mi>c</mi><mn>1</mn></msub><mi>t</mi><mo>+</mo><msub><mi>c</mi><mn>0</mn></msub><mo>=</mo><mn>0</mn></mrow></math>
+          <math display="block"><mtable class="lines"><mtr><mtd><msub><mi>c</mi><mn>3</mn></msub></mtd><mtd><mrow><mo>=</mo><mrow><mn>4</mn><mi>b</mi></mrow></mrow></mtd></mtr><mtr><mtd><msub><mi>c</mi><mn>2</mn></msub></mtd><mtd><mrow><mo>=</mo><mrow><mn>4</mn><msup><mi>b</mi><mn>2</mn></msup><mo>+</mo><mn>2</mn><mi>K</mi><mo>+</mo><mn>4</mn><msup><mi class="R">R</mi><mn>2</mn></msup><msubsup><mi>d</mi><mi>z</mi><mn>2</mn></msubsup></mrow></mrow></mtd></mtr><mtr><mtd><msub><mi>c</mi><mn>1</mn></msub></mtd><mtd><mrow><mo>=</mo><mrow><mn>4</mn><mi>b</mi><mi>K</mi><mo>+</mo><mn>8</mn><msup><mi class="R">R</mi><mn>2</mn></msup><msub><mi>o</mi><mi>z</mi></msub><msub><mi>d</mi><mi>z</mi></msub></mrow></mrow></mtd></mtr><mtr><mtd><msub><mi>c</mi><mn>0</mn></msub></mtd><mtd><mrow><mo>=</mo><mrow><msup><mi>K</mi><mn>2</mn></msup><mo>+</mo><mn>4</mn><msup><mi class="R">R</mi><mn>2</mn></msup><mrow><mo lspace="0" rspace="0">(</mo><msubsup><mi>o</mi><mi>z</mi><mn>2</mn></msubsup><mo>−</mo><msup><mi class="r">r</mi><mn>2</mn></msup><mo lspace="0" rspace="0">)</mo></mrow></mrow></mrow></mtd></mtr></mtable></math>
+          <p>A ray can cross the tube twice, so there can be four solutions. The smallest one is the point you see. No solution means the ray misses.</p>
+        </section>
+
+        <section>
+          <h2>Finding the nearest root</h2>
+          <p>A GPU computes with 32-bit numbers, and the closed formula for a quartic loses too much precision there. The shader searches instead.</p>
+          <ol>
+            <li>It moves <math><mrow><mi>o</mi></mrow></math> to the point of the ray closest to the center. Then <math><mrow><mi>b</mi></mrow></math> is zero, apart from rounding, and the numbers stay small. If that point is farther than <math><mrow><mi class="R">R</mi><mo>+</mo><mi class="r">r</mi></mrow></math>, the pixel is black at once.</li>
+            <li>The second derivative of the quartic is a quadratic. Its two roots cut the segment from <math><mrow><mo>−</mo><mrow><mo lspace="0" rspace="0">(</mo><mi class="R">R</mi><mo>+</mo><mi class="r">r</mi><mo lspace="0" rspace="0">)</mo></mrow></mrow></math> to <math><mrow><mi class="R">R</mi><mo>+</mo><mi class="r">r</mi></mrow></math> into pieces where the first derivative only goes up or only down.</li>
+            <li>In each piece where the first derivative changes sign, 28 halvings pin down where. Those points cut the segment again, into pieces where the quartic itself only goes up or down.</li>
+            <li>The same halving finds each root of the quartic. The first one is the hit.</li>
+          </ol>
+          <p>My first shader used the wrong equation, a quadratic, where the torus needs a quartic. Seen from the front it was almost right. Tilted, two round black holes appeared in the middle.</p>
+        </section>
+
+        <section>
+          <h2>Normal and brightness</h2>
+          <p>Call <math><mrow><mi>p</mi></mrow></math> the hit point, in the donut's frame. The nearest point of the ring is <math><mrow><mi>q</mi></mrow></math>, and the normal <math><mrow><mi>n</mi></mrow></math> points from <math><mrow><mi>q</mi></mrow></math> to <math><mrow><mi>p</mi></mrow></math>.</p>
+          <math display="block"><mrow><mi>q</mi><mo>=</mo><mi class="R">R</mi><mo>·</mo><mfrac><mrow><mo lspace="0" rspace="0">(</mo><msub><mi>p</mi><mi>x</mi></msub><mo>,</mo><msub><mi>p</mi><mi>y</mi></msub><mo>,</mo><mn>0</mn><mo lspace="0" rspace="0">)</mo></mrow><msqrt><mrow><msubsup><mi>p</mi><mi>x</mi><mn>2</mn></msubsup><mo>+</mo><msubsup><mi>p</mi><mi>y</mi><mn>2</mn></msubsup></mrow></msqrt></mfrac><mspace width="1.5em"/><mi>n</mi><mo>=</mo><mfrac><mrow><mi>p</mi><mo>−</mo><mi>q</mi></mrow><mi class="r">r</mi></mfrac></mrow></math>
+          <p>A pixel is bright when its normal faces both the light <math><mrow><mi>l</mi></mrow></math> and the eye. A negative product counts as zero, and the result stops at 1.</p>
+          <math display="block"><mrow><mi>I</mi><mo>=</mo><mn>1.1</mn><mo>·</mo><mrow><mo lspace="0" rspace="0">(</mo><mi>n</mi><mo>·</mo><mi>l</mi><mo lspace="0" rspace="0">)</mo></mrow><mrow><mo lspace="0" rspace="0">(</mo><mi>n</mi><mo>·</mo><mrow><mo lspace="0" rspace="0">(</mo><mo lspace="0" rspace="0">−</mo><mi>d</mi><mo lspace="0" rspace="0">)</mo></mrow><mo lspace="0" rspace="0">)</mo></mrow></mrow></math>
+        </section>
+
+        <section>
+          <h2>Letters first, numbers last</h2>
+          <p>The terminal version is written in Heat, my own programming language, not public yet. It does not measure anything point by point. The pixel <math><mrow><mi>u</mi></mrow></math>, <math><mrow><mi>v</mi></mrow></math> and the time <math><mrow><mi>t</mi></mrow></math> stay letters. The program writes the torus equation as on paper, solves it once, and derives the normal and the brightness as formulas.</p>
+          <p>Numbers come at the very end: the formula becomes a function, called for each character of each frame.</p>
+        </section>
+
+        <section>
+          <h2>In a terminal</h2>
+          <p>This is one real frame of the terminal version, drawn with ten characters from dark to bright.</p>
+          <pre aria-label="The donut drawn with text characters" role="img">                     ............
+               ..:::-----=====-----:::..
+           ..::--===++++++****++++++==---:..
+         .::--==+++****%%%%%%%%%%%%***+++==-::.
+       .:--==++***%%%%%##############%%%**++==-:.
+     .::-==++***%%%%#######@@@@@@@@@@####%%**++=-:.
+    .:--=++****%%%%#######@@@@@@@@@@@@@@@###%%**+=-:.
+   .:-==++****%%%%%%%########@@@@@@@@@@@@@@###%%*++=-:.
+  .:-==++*****%%%%%%%%%%%%%%#####@@@@@@@@@@@@###%%*+=-:.
+ .:--=+++********************%%%####@@@@@@@@@@@##%%*+=-:.
+ .:-==+++*******++++========+++**%%%###@@@@@@@@@##%%*+=-:.
+ .:-==++*****++++==---::::::---==+**%%%##@@@@@@@###%%*+=-:.
+.:--=+++****+++===-::..      ..::-==+**%%###@@@@@##%%**+=-:.
+ :--=+++****+++==--:..           .:-==+**%%#########%%*+=-:.
+ .:-=+++******++==--:::...         .:-=++*%%########%%*++=-:
+ .:-==++********+++===---::.        .:-=++*%%%#####%%%*++=-:.
+ .:-==++***%%%%%*****++++==-::.      .:-=++*%%%%##%%%**++=-:.
+  .:-=++**%%%%%%%%%%%%%%***+==-:..   .:-==+**%%%%%%%%**+==-:
+   .:-=++*%%%############%%**+=--:...::-==++**%%%%%%**++=-:.
+    .:-=+**%%###@@@@@@@@@##%%*++=--::---=+++***%%%***++==-:.
+     .:-=+**%%###@@@@@@@@@##%%**++======+++*********++==-:.
+      .:-=++*%%###@@@@@@@@@##%%***++++++++*********++==-:.
+        .:-=++*%%###@@@@@@@###%%%***************+++==--:.
+          .:-=++**%%##########%%%%***********++++===-::.
+            .:-==++**%%%%%%%%%%%%%*******++++++==--::.
+              .::-==+++**************++++++====--::.
+                 ..:---===++++++++++++=====---::..
+                     ..:::--------------::::..
+                            ............</pre>
+          <p>First version in 2022.</p>
+        </section>
+      </article>
+    </main>
+
+    <footer>
+      <a href="https://github.com/Lucasbk38/Donut">Code on GitHub</a>
+      <a href="./STIX-OFL.txt">Font license (STIX Two Text)</a>
+    </footer>
   </body>
 </html>
