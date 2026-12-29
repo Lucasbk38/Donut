@@ -38,7 +38,7 @@ One real frame of the terminal version, in an 80 x 32 terminal.
 
 ![The ray tracer: a white donut on black, tilted, with the far side of the tube seen through the hole](docs/ray-tracer.webp)
 
-The ray tracer, in a browser.
+The ray tracer, in a browser. **[See it turn](https://lucasbk38.github.io/Donut/)** (it needs a browser with WebGPU).
 
 ## What is here
 

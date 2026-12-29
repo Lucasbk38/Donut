@@ -11,6 +11,18 @@ canvas {
   height: 100vh;
 }
 
+#code {
+  position: fixed;
+  right: 20px;
+  bottom: 16px;
+  color: #999;
+  font: 14px system-ui, sans-serif;
+}
+
+#code:hover, #code:focus-visible {
+  color: #fff;
+}
+
 #error {
   position: fixed;
   inset: 0;
